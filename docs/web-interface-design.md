@@ -262,6 +262,7 @@ In addition to global time and cameras, support:
 - Download state: pending, downloading, downloaded, retry wait, unavailable, failed.
 - Processing state: new, processing, done, retry wait, failed, missing.
 - Classification: any, classified, not classified.
+- Presence filter: any, rejected, not rejected (includes not evaluated). Uses the current `decision_rejected` flag, not missing classification data or a historical decision's outcome.
 - Contains wildlife: yes/no.
 - Interesting: yes/no.
 - Species: normalized, case-insensitive species label from `species_json`.
@@ -306,7 +307,7 @@ Each card shows:
 - Wildlife/interesting marker when applicable.
 - Top species and confidence.
 - At most two lines of summary.
-- Compact download and processing states.
+- Compact download and processing states. Decision-rejected images show “Skipped by presence filter” and a neutral “Vision: skipped” badge, not “Awaiting classification” or a successful model badge. Show fauna probability and the applied threshold, distinctly from vision confidence. Rejections are not verified absence of fauna. Apply the same state labeling in table view.
 - A clear placeholder for pending, unavailable, failed, or locally missing content.
 
 The entire card opens Image detail. Secondary actions available from a menu are “Copy detail link,” “Copy NVR image URL,” and, once resolved, “Copy NVR video URL.” The menu must be keyboard accessible and must not rely on hover.
@@ -766,6 +767,7 @@ camera (repeatable)
 download_status (repeatable)
 processing_status (repeatable)
 classified, contains_wildlife, interesting
+decision_rejected (boolean; false includes not evaluated/requeued images)
 species (repeatable)
 confidence_min
 model, prompt_version
@@ -775,6 +777,11 @@ sort
 limit
 cursor
 ```
+
+List responses include the current `decision_rejected` boolean and nullable
+`decision` summary (`probability`, `threshold`, `model`). Historical metadata may
+remain after requeue; only the boolean indicates a current rejection. Detail
+responses additionally include the full stored decision metadata.
 
 Example response:
 

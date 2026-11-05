@@ -42,9 +42,16 @@ Passing decisions remain stored even if vision classification fails or succeeds.
 Rejections use the existing `done` processing state with `decision_rejected = 1`
 and **do not create a wildlife classification**. They are not independently
 verified negative detections and are excluded from no-wildlife garbage collection.
-The image detail API and UI expose the filter outcome separately. Historical
-records remain unchanged, with null decision metadata, and are not automatically
-reprocessed.
+The image list and detail APIs expose the filter outcome separately. In **Images →
+Image filters → Presence filter**, choose **Rejected** to view skipped images
+(`/images?range=all&decision_rejected=true`). Cards and table rows show **Skipped by
+presence filter**, **Vision: skipped**, and the fauna probability/threshold rather
+than implying classification is pending or that fauna absence was verified.
+The **Not rejected** option also includes images that have not been evaluated;
+it does not mean that the presence model accepted them. This filter uses the
+current `decision_rejected` flag, so requeued images stop matching even while
+retaining historical decision metadata. Historical records remain unchanged,
+with null decision metadata, and are not automatically reprocessed.
 
 To reevaluate rejected images, first change the model, threshold, or prompt in
 your configuration (or disable the filter), then run:

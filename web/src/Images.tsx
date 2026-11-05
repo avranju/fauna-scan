@@ -4,7 +4,16 @@ import { useInfiniteQuery } from '@tanstack/react-query';
 import { Grid2X2, List, SlidersHorizontal } from 'lucide-react';
 import { api, nameOf, percent, speciesOf, useApi, type ImagePage } from './api';
 import { defaultRange, imageParams, searchParams } from './filters';
-import { Badge, Empty, ErrorBox, ImageCard, Loading, Photo, Time } from './ui';
+import {
+  Badge,
+  Empty,
+  ErrorBox,
+  ImageCard,
+  Loading,
+  Photo,
+  ProcessingBadge,
+  Time,
+} from './ui';
 
 export function Images() {
   const [params, setParams] = useSearchParams();
@@ -40,6 +49,7 @@ export function Images() {
     'download_status',
     'processing_status',
     'classified',
+    'decision_rejected',
     'contains_wildlife',
     'interesting',
     'species',
@@ -151,6 +161,7 @@ export function Images() {
           {[
             'processing_status',
             'classified',
+            'decision_rejected',
             'contains_wildlife',
             'interesting',
             'species',
@@ -165,7 +176,9 @@ export function Images() {
             .filter((k) => params.has(k))
             .map((k) => (
               <button key={k} onClick={() => update(k, '')}>
-                {k === 'q' ? 'Search' : k.replaceAll('_', ' ')}: {params.get(k)}{' '}
+                {k === 'decision_rejected'
+                  ? `Presence filter: ${params.get(k) === 'true' ? 'Rejected' : 'Not rejected'}`
+                  : `${k === 'q' ? 'Search' : k.replaceAll('_', ' ')}: ${params.get(k)}`}{' '}
                 ×
               </button>
             ))}
@@ -233,6 +246,19 @@ export function Images() {
                     : ''}
                 </option>
               ))}
+            </select>
+          </label>
+          <label>
+            Presence filter
+            <select
+              name="decision_rejected"
+              defaultValue={params.get('decision_rejected') || ''}
+            >
+              <option value="">Any</option>
+              <option value="true">Rejected</option>
+              <option value="false">
+                Not rejected (includes not evaluated)
+              </option>
             </select>
           </label>
           {[
@@ -373,7 +399,7 @@ export function Images() {
                 <th>Captured</th>
                 <th>Camera</th>
                 <th>Download</th>
-                <th>Model state</th>
+                <th>Processing</th>
                 <th>Wildlife</th>
                 {!hidden.includes('species') && <th>Species</th>}
                 {!hidden.includes('confidence') && <th>Confidence</th>}
@@ -403,7 +429,21 @@ export function Images() {
                     <Badge category="Download" value={i.download_status} />
                   </td>
                   <td>
-                    <Badge category="Model" value={i.processing_status} />
+                    <ProcessingBadge
+                      status={i.processing_status}
+                      decisionRejected={i.decision_rejected}
+                    />
+                    {i.decision_rejected && (
+                      <>
+                        <div>Skipped by presence filter</div>
+                        {i.decision && (
+                          <div className="muted text-xs">
+                            Fauna probability: {percent(i.decision.probability)}{' '}
+                            · Threshold: {percent(i.decision.threshold)}
+                          </div>
+                        )}
+                      </>
+                    )}
                   </td>
                   <td>
                     {i.classification

@@ -47,6 +47,12 @@ pub(super) fn predicates(f: &WebImageFilter, c: &str, postgres: bool) -> (Vec<St
             }
         }
     }
+    if let Some(rejected) = f.advanced.decision_rejected {
+        conditions.push(format!(
+            "images.decision_rejected = {}",
+            i32::from(rejected)
+        ));
+    }
     if let Some(v) = &f.classified {
         conditions.push(format!(
             "{c}.id IS {}NULL",

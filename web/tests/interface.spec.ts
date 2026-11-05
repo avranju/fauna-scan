@@ -401,6 +401,118 @@ test('image filters and pagination use the server and preserve existing items', 
   ).toBeVisible();
 });
 
+test('presence rejection filter is shareable and grid/table distinguish skipped from pending', async ({
+  page,
+}) => {
+  const decision = {
+    probability: 0.5,
+    threshold: 0.6,
+    model: 'local-presence',
+  };
+  const rejected = {
+    ...image,
+    id: 2,
+    classification: null,
+    decision_rejected: true,
+    decision,
+  };
+  // A requeued image can retain a prior decision, but is not currently rejected.
+  const pending = {
+    ...image,
+    id: 3,
+    processing_status: 'new',
+    classification: null,
+    decision_rejected: false,
+    decision,
+  };
+  const classified = { ...image, decision_rejected: false, decision: null };
+  const queries: string[] = [];
+  await page.route('**/api/v1/images?**', (route) => {
+    const url = new URL(route.request().url());
+    queries.push(url.search);
+    const flag = url.searchParams.get('decision_rejected');
+    const data =
+      flag === 'true'
+        ? [rejected]
+        : flag === 'false'
+          ? [pending, classified]
+          : [rejected, pending, classified];
+    return route.fulfill({
+      json: {
+        data,
+        page: { next_cursor: null, has_more: false },
+        generated_at: captured,
+      },
+    });
+  });
+  await page.goto('/images?range=all');
+  await expect(page.locator('.image-card')).toHaveCount(3);
+  const rejectedCard = page
+    .locator('.image-card')
+    .filter({ hasText: 'Skipped by presence filter' });
+  await expect(rejectedCard).toHaveCount(1);
+  await expect(rejectedCard).toContainText('Vision: skipped');
+  await expect(rejectedCard).toContainText(
+    'Not sent for vision classification',
+  );
+  await expect(rejectedCard).toContainText('Fauna probability: 50%');
+  await expect(rejectedCard).toContainText('Threshold: 60%');
+  await expect(rejectedCard).not.toContainText('Awaiting classification');
+  await expect(rejectedCard).not.toContainText('Model: done');
+  await expect(rejectedCard.locator('.badge.neutral')).toContainText(
+    'Vision: skipped',
+  );
+  await expect(
+    page.locator('.image-card').filter({ hasText: 'Awaiting classification' }),
+  ).toHaveCount(1);
+  await expect(
+    page.locator('.image-card').filter({ hasText: classification.summary }),
+  ).toHaveCount(1);
+  await page.getByRole('button', { name: /Image filters/ }).click();
+  await page
+    .getByRole('combobox', { name: 'Presence filter', exact: true })
+    .selectOption('true');
+  await page.getByRole('button', { name: 'Apply image filters' }).click();
+  await expect(page).toHaveURL(/decision_rejected=true/);
+  await expect(page.locator('.image-card')).toHaveCount(1);
+  expect(queries.some((q) => q.includes('decision_rejected=true'))).toBe(true);
+  await expect(
+    page.getByRole('button', { name: /^Presence filter: Rejected/ }),
+  ).toBeVisible();
+  await expect(rejectedCard.locator('a').first()).toHaveAttribute(
+    'href',
+    /decision_rejected=true/,
+  );
+  await page.getByRole('button', { name: 'Table view' }).click();
+  const row = page.locator('tbody tr');
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText('Skipped by presence filter');
+  await expect(row).toContainText('Vision: skipped');
+  await expect(row).toContainText('Fauna probability: 50%');
+  await expect(row).toContainText('Threshold: 60%');
+  await expect(row).not.toContainText('Model: done');
+  await expect(row.locator('td').nth(5)).toHaveText('—');
+  await page.reload();
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText('Vision: skipped');
+  await page.getByRole('button', { name: /Image filters/ }).click();
+  await expect(
+    page.getByRole('combobox', { name: 'Presence filter', exact: true }),
+  ).toHaveValue('true');
+  await page
+    .getByRole('button', { name: /^Presence filter: Rejected/ })
+    .click();
+  await expect(page).not.toHaveURL(/decision_rejected/);
+  await expect(row).toHaveCount(3);
+  await page
+    .getByRole('combobox', { name: 'Presence filter', exact: true })
+    .selectOption('false');
+  await page.getByRole('button', { name: 'Apply image filters' }).click();
+  await expect(page).toHaveURL(/decision_rejected=false/);
+  await expect(row).toHaveCount(2);
+  await expect(page.getByText('Skipped by presence filter')).toHaveCount(0);
+});
+
 test('header search spans the archive and keeps results through exploration', async ({
   page,
 }) => {

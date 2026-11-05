@@ -13,6 +13,7 @@ import {
   LoaderCircle,
   MoreHorizontal,
   Star,
+  SkipForward,
 } from 'lucide-react';
 import {
   useApi,
@@ -56,13 +57,16 @@ export function Badge({
   ].includes(value);
   const active = ['processing', 'downloading', 'active'].includes(value);
   const warn = ['retry_wait', 'retrying', 'degraded'].includes(value);
-  const Icon = good
-    ? Check
-    : bad || warn
-      ? AlertCircle
-      : active
-        ? LoaderCircle
-        : Clock;
+  const Icon =
+    value === 'skipped'
+      ? SkipForward
+      : good
+        ? Check
+        : bad || warn
+          ? AlertCircle
+          : active
+            ? LoaderCircle
+            : Clock;
   return (
     <span
       className={`badge ${good ? 'good' : bad ? 'bad' : active ? 'active' : warn ? 'warn' : 'neutral'}`}
@@ -71,6 +75,20 @@ export function Badge({
       {category ? `${category}: ` : ''}
       {value.replaceAll('_', ' ')}
     </span>
+  );
+}
+
+export function ProcessingBadge({
+  status,
+  decisionRejected,
+}: {
+  status: string;
+  decisionRejected?: boolean;
+}) {
+  return decisionRejected ? (
+    <Badge category="Vision" value="skipped" />
+  ) : (
+    <Badge category="Model" value={status} />
   );
 }
 
@@ -264,6 +282,7 @@ export function ImageCard({
   const detail = useApi<ImageDetail>(`images/${image.id}`, '', menuOpen);
   const href = `/images/${image.id}?${search}`;
   const c = image.classification;
+  const rejected = image.decision_rejected === true;
   return (
     <article className="image-card">
       <Link
@@ -275,7 +294,7 @@ export function ImageCard({
             src={image.thumbnail_url}
             alt={c?.summary || `Captured image from ${nameOf(image.camera)}`}
           />
-          {c?.interesting && (
+          {!rejected && c?.interesting && (
             <span className="interesting">
               <Star size={12} />
               Interesting
@@ -291,19 +310,32 @@ export function ImageCard({
           </div>
           <div className="species">
             <span>
-              {c?.contains_wildlife && <Leaf size={14} />}{' '}
-              {speciesOf(c) ||
-                (c ? 'No species identified' : 'Awaiting classification')}
+              {!rejected && c?.contains_wildlife && <Leaf size={14} />}{' '}
+              {rejected
+                ? 'Skipped by presence filter'
+                : speciesOf(c) ||
+                  (c ? 'No species identified' : 'Awaiting classification')}
             </span>
-            <span>{percent(c?.confidence)}</span>
+            {!rejected && <span>{percent(c?.confidence)}</span>}
           </div>
           <p className="summary">
-            {c?.summary ||
-              'Classification will appear here when processing is complete.'}
+            {rejected
+              ? 'Not sent for vision classification. Not a verified absence of fauna.'
+              : c?.summary ||
+                'Classification will appear here when processing is complete.'}
           </p>
+          {rejected && image.decision && (
+            <p className="muted text-xs">
+              Fauna probability: {percent(image.decision.probability)} ·
+              Threshold: {percent(image.decision.threshold)}
+            </p>
+          )}
           <div className="badges">
             <Badge category="Download" value={image.download_status} />
-            <Badge category="Model" value={image.processing_status} />
+            <ProcessingBadge
+              status={image.processing_status}
+              decisionRejected={rejected}
+            />
           </div>
         </div>
       </Link>

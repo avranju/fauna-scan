@@ -145,6 +145,121 @@ async fn postgres_decision_persistence_reprocessing_and_generation_guards() {
 
 #[tokio::test]
 #[ignore = "requires FAUNA_SCAN_TEST_POSTGRES_URL"]
+async fn postgres_presence_filter_lists_only_current_rejections_with_summary_metadata() {
+    let (pool, schema) = setup_test_schema("decision_list_filter", 4).await;
+    let base_url = std::env::var("FAUNA_SCAN_TEST_POSTGRES_URL").unwrap();
+    let store = PostgresDataStore::connect(&Secret::new(schema_url(&base_url, &schema)), 4)
+        .await
+        .unwrap();
+    let ops = store.ops();
+    let camera = insert_camera(&pool, 1, "103").await;
+    let now = Timestamp::new(Utc::now());
+    let mut ids = Vec::new();
+    for (index, (rejected, status)) in [
+        (true, "done"),
+        (true, "done"),
+        (false, "new"),
+        (false, "done"),
+        (false, "done"),
+        (false, "failed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let capture = format!("2026-01-0{}T00:00:00Z", index + 1);
+        let id = insert_image(&pool, camera, "103", &capture, "downloaded", status).await;
+        ids.push(id);
+        if index < 4 {
+            let probability = if index == 3 { 0.9 } else { 0.2 };
+            let decision = DecisionRecord {
+                probability,
+                threshold: 0.6,
+                model: "presence".into(),
+                prompt: "Actual fauna?".into(),
+                rejected: probability <= 0.6,
+                processing_generation: 1,
+                request_started_at: now,
+                request_completed_at: now,
+            };
+            sqlx::query(
+                "UPDATE images SET decision_json = $1, decision_rejected = $2 WHERE id = $3",
+            )
+            .bind(serde_json::to_string(&decision).unwrap())
+            .bind(i64::from(rejected))
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+    let mut filter = WebImageFilter {
+        scope: WebScopeFilter {
+            from: None,
+            to: None,
+            camera_ids: vec![],
+        },
+        download_status: None,
+        processing_status: None,
+        classified: None,
+        contains_wildlife: None,
+        is_interesting: None,
+        confidence_min: None,
+        advanced: WebAdvancedFilter {
+            decision_rejected: Some(true),
+            ..Default::default()
+        },
+    };
+    let mut query = WebImageQuery {
+        filter: filter.clone(),
+        order: WebImageOrder::CapturedDescending,
+        limit: 1,
+        cursor: None,
+    };
+    let (first, next) = ops.web_query_images(&query).await.unwrap();
+    assert_eq!(first[0].id, ids[1]);
+    assert!(first[0].decision_rejected);
+    assert_eq!(first[0].decision.as_ref().unwrap().probability, 0.2);
+    assert_eq!(first[0].decision.as_ref().unwrap().threshold, 0.6);
+    assert_eq!(first[0].decision.as_ref().unwrap().model, "presence");
+    assert!(first[0].classification.is_none());
+    query.cursor = next;
+    let (second, next) = ops.web_query_images(&query).await.unwrap();
+    assert_eq!(second[0].id, ids[0]);
+    assert!(next.is_none());
+    assert_eq!(ops.web_overview(&filter).await.unwrap().discovered, 2);
+    filter.advanced.decision_rejected = Some(false);
+    query.filter = filter.clone();
+    query.limit = 10;
+    query.cursor = None;
+    let (others, _) = ops.web_query_images(&query).await.unwrap();
+    assert_eq!(others.len(), 4);
+    assert!(others.iter().all(|i| !i.decision_rejected));
+    assert!(
+        others
+            .iter()
+            .find(|i| i.id == ids[2])
+            .unwrap()
+            .decision
+            .is_some()
+    );
+    assert!(
+        others
+            .iter()
+            .find(|i| i.id == ids[4])
+            .unwrap()
+            .decision
+            .is_none()
+    );
+    assert_eq!(ops.web_overview(&filter).await.unwrap().discovered, 4);
+    filter.advanced.decision_rejected = Some(true);
+    filter.processing_status = Some(WebProcessingStatusFilter::OneOf(vec!["new".into()]));
+    query.filter = filter;
+    assert!(ops.web_query_images(&query).await.unwrap().0.is_empty());
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires FAUNA_SCAN_TEST_POSTGRES_URL"]
 async fn sqlite_to_postgres_transfer_preserves_decision_and_rejected_state() {
     let (pool, schema) = setup_test_schema("decision_transfer", 2).await;
     let base_url = std::env::var("FAUNA_SCAN_TEST_POSTGRES_URL").unwrap();

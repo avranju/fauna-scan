@@ -477,6 +477,7 @@ struct ImageParams {
     contains_wildlife: Option<bool>,
     interesting: Option<bool>,
     classified: Option<bool>,
+    decision_rejected: Option<bool>,
     confidence_min: Option<f64>,
     sort: Option<String>,
     limit: Option<u32>,
@@ -514,6 +515,8 @@ struct ClassificationSummary {
 
 #[derive(Serialize)]
 struct ImageSummary {
+    decision_rejected: bool,
+    decision: Option<WebDecisionSummary>,
     id: i64,
     captured_at: String,
     capture_end_at: Option<String>,
@@ -676,6 +679,8 @@ async fn query_images_page(
     let data: Vec<ImageSummary> = summaries
         .into_iter()
         .map(|s| ImageSummary {
+            decision_rejected: s.decision_rejected,
+            decision: s.decision,
             id: s.id,
             captured_at: s.captured_at,
             capture_end_at: s.capture_end_at,
@@ -844,6 +849,7 @@ fn build_image_filter(params: &ImageParams) -> Result<WebImageFilter, WebError> 
         is_interesting,
         confidence_min,
         advanced: WebAdvancedFilter {
+            decision_rejected: params.decision_rejected,
             time_field,
             species: params
                 .species
@@ -974,6 +980,8 @@ async fn api_image(
     Ok(Json(json!({
         "id": detail.id,
         "image_key": detail.image_key,
+        "decision_rejected": detail.decision_rejected,
+        "decision": detail.decision,
         "file": file,
         "captured_at": detail.captured_at,
         "capture_end_at": detail.capture_end_at,
@@ -1628,7 +1636,7 @@ fn parse_image_params(raw: Option<String>) -> Result<ImageParams, WebError> {
     let mut object = serde_json::Map::new();
     for (key, value) in values {
         let parsed = match key.as_str() {
-            "contains_wildlife" | "interesting" | "classified" => json!(
+            "contains_wildlife" | "interesting" | "classified" | "decision_rejected" => json!(
                 value
                     .parse::<bool>()
                     .map_err(|_| WebError::bad_request("invalid boolean filter"))?
@@ -2089,6 +2097,131 @@ mod tests {
                 .bind(id).bind(format!("image-{id}")).execute(&pool).await.unwrap();
         }
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn decision_filter_and_summary_follow_current_rejection_state() {
+        let (root, state) = test_state().await;
+        add_images(&root).await;
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite://{}",
+            root.path().join("web.sqlite3").display()
+        ))
+        .await
+        .unwrap();
+        let now: Timestamp = "2026-07-21T10:00:00Z".parse().unwrap();
+        for (id, rejected, status, probability) in [
+            (2, true, "done", 0.2),
+            (3, false, "new", 0.2),
+            (4, false, "retry_wait", 0.9),
+        ] {
+            let decision = crate::decision::DecisionRecord {
+                probability,
+                threshold: 0.6,
+                model: "local-presence".into(),
+                prompt: "Actual fauna?".into(),
+                rejected: probability <= 0.6,
+                processing_generation: 1,
+                request_started_at: now,
+                request_completed_at: now,
+            };
+            sqlx::query("UPDATE images SET decision_json = ?, decision_rejected = ?, processing_status = ?, download_status = 'downloaded', local_path = ? WHERE id = ?")
+                .bind(serde_json::to_string(&decision).unwrap()).bind(i64::from(rejected)).bind(status)
+                .bind(root.path().join("images/one.jpg").to_str().unwrap()).bind(id).execute(&pool).await.unwrap();
+        }
+        // Another rejection at the same capture time exercises signed pagination and neighbors.
+        sqlx::query("INSERT INTO images (id,image_key,camera_id,track_id,capture_start_at,playback_uri,canonical_playback_uri,download_status,processing_status,local_path,decision_json,decision_rejected,discovered_at,created_at,updated_at) SELECT 5,'image-5',camera_id,track_id,capture_start_at,playback_uri,canonical_playback_uri,download_status,processing_status,local_path,decision_json,decision_rejected,discovered_at,created_at,updated_at FROM images WHERE id=2")
+            .execute(&pool).await.unwrap();
+        pool.close().await;
+        for (query, expected) in [
+            ("decision_rejected=true", vec![5, 2]),
+            ("decision_rejected=false", vec![4, 3, 1]),
+            (
+                "decision_rejected=true&classified=false&processing_status=done",
+                vec![5, 2],
+            ),
+            ("decision_rejected=true&classified=true", vec![]),
+            ("decision_rejected=true&processing_status=new", vec![]),
+            ("decision_rejected=true&contains_wildlife=false", vec![]),
+            ("decision_rejected=true&camera=99", vec![]),
+            ("decision_rejected=true&from=2026-07-22T00:00:00Z", vec![]),
+        ] {
+            let (status, images) = get_json(&state, &format!("/api/v1/images?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{images}");
+            let ids: Vec<_> = images["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(ids, expected, "{query}");
+            let (_, overview) = get_json(&state, &format!("/api/v1/overview?{query}")).await;
+            assert_eq!(overview["counts"]["discovered"], expected.len(), "{query}");
+        }
+        let (_, images) = get_json(&state, "/api/v1/images?decision_rejected=true&limit=1").await;
+        let rejected = &images["data"][0];
+        assert_eq!(rejected["decision_rejected"], true);
+        assert_eq!(rejected["processing_status"], "done");
+        assert!(rejected["classification"].is_null());
+        assert_eq!(
+            rejected["decision"],
+            json!({"probability":0.2,"threshold":0.6,"model":"local-presence"})
+        );
+        let cursor = images["page"]["next_cursor"].as_str().unwrap();
+        let (_, second) = get_json(
+            &state,
+            &format!("/api/v1/images?decision_rejected=true&limit=1&cursor={cursor}"),
+        )
+        .await;
+        assert_eq!(second["data"][0]["id"], 2);
+        assert!(second["page"]["next_cursor"].is_null());
+        assert_eq!(
+            get_json(
+                &state,
+                &format!("/api/v1/images?decision_rejected=false&cursor={cursor}")
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        for invalid in [
+            "decision_rejected=yes",
+            "decision_rejected=",
+            "decision_rejected=true&decision_rejected=false",
+        ] {
+            assert_eq!(
+                get_json(&state, &format!("/api/v1/images?{invalid}"))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let (_, facets) = get_json(&state, "/api/v1/images/facets?decision_rejected=true").await;
+        assert_eq!(facets["processing_status"]["done"], 2);
+        assert_eq!(facets["processing_status"]["new"], 0);
+        let (_, neighbors) =
+            get_json(&state, "/api/v1/images/5/neighbors?decision_rejected=true").await;
+        assert_eq!(neighbors["next"], 2);
+        assert!(neighbors["previous"].is_null());
+        let (_, detail) = get_json(&state, "/api/v1/images/2").await;
+        assert_eq!(detail["decision_rejected"], true);
+        assert_eq!(detail["decision"]["probability"], 0.2);
+        assert_eq!(detail["decision"]["prompt"], "Actual fauna?");
+        let (_, historical) = get_json(&state, "/api/v1/images/1").await;
+        assert_eq!(historical["decision_rejected"], false);
+        assert!(historical["decision"].is_null());
+        // A prior rejection's metadata is retained on requeue, but it must no longer match.
+        state
+            .ops
+            .requeue_decision_rejected(Some(ImageId::new(2)), &Timestamp::new(Utc::now()))
+            .await
+            .unwrap();
+        let (_, images) = get_json(&state, "/api/v1/images?decision_rejected=true").await;
+        assert_eq!(images["data"].as_array().unwrap().len(), 1);
+        assert_eq!(images["data"][0]["id"], 5);
+        let (_, queued) = get_json(&state, "/api/v1/images/2").await;
+        assert_eq!(queued["decision_rejected"], false);
+        assert_eq!(queued["decision"]["rejected"], true);
     }
 
     #[tokio::test]

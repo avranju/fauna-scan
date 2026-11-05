@@ -30,7 +30,15 @@ export interface Classification {
   structured?: Record<string, unknown>;
 }
 
+export interface DecisionSummary {
+  probability: number;
+  threshold: number;
+  model: string;
+}
+
 export interface ImageRecord {
+  decision_rejected?: boolean;
+  decision?: DecisionSummary | null;
   id: number;
   captured_at: string;
   capture_end_at: string | null;

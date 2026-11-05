@@ -6,7 +6,7 @@
 //! response bodies.
 
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::domain::Timestamp;
 
@@ -58,6 +58,8 @@ pub struct WebImageFilter {
 /// Optional explorer filters, shared by both database backends.
 #[derive(Debug, Clone, Default)]
 pub struct WebAdvancedFilter {
+    /// Current rejection flag, not the outcome of a historical decision.
+    pub decision_rejected: Option<bool>,
     pub time_field: String,
     pub species: Vec<String>,
     pub model: Option<String>,
@@ -133,6 +135,14 @@ pub struct WebClassificationSummary {
     pub completed_at: String,
 }
 
+/// Compact presence-filter metadata for image lists (no repeated prompt text).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDecisionSummary {
+    pub probability: f64,
+    pub threshold: f64,
+    pub model: String,
+}
+
 /// Camera summary for the image list API.
 #[derive(Debug, Clone, Serialize)]
 pub struct WebCameraSummary {
@@ -144,6 +154,8 @@ pub struct WebCameraSummary {
 /// Image summary record for the image list API.
 #[derive(Debug, Clone, Serialize)]
 pub struct WebImageSummaryRecord {
+    pub decision_rejected: bool,
+    pub decision: Option<WebDecisionSummary>,
     #[serde(skip)]
     pub local_path: Option<String>,
     pub id: i64,
@@ -366,9 +378,13 @@ impl WebImageSummaryRecord {
         download_status: String,
         processing_status: String,
         classification: Option<WebClassificationSummary>,
+        decision_rejected: bool,
+        decision: Option<WebDecisionSummary>,
     ) -> Self {
         let has_content = download_status == "downloaded" && local_path.is_some();
         Self {
+            decision_rejected,
+            decision,
             local_path,
             id,
             captured_at,

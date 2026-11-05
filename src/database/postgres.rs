@@ -392,6 +392,7 @@ impl PostgresDataStore {
                       classifications.summary, classifications.species_json, classifications.confidence,
                       classifications.model, classifications.prompt_version, classifications.request_started_at,
                       classifications.request_completed_at, classifications.created_at,
+                      images.decision_rejected, images.decision_json,
                       {sort_expression} AS sort_value
                FROM images
                LEFT JOIN cameras ON cameras.id = images.camera_id
@@ -1136,6 +1137,24 @@ async fn build_image_summaries_pg(
             name: camera_name.clone(),
             channel: camera_channel,
         };
+        let rejected: i64 = row
+            .try_get("decision_rejected")
+            .map_err(|e| map_sqlx_error("build_summaries", e))?;
+        let decision_json: Option<String> = row
+            .try_get("decision_json")
+            .map_err(|e| map_sqlx_error("build_summaries", e))?;
+        let decision = decision_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| {
+                AppError::with_source(
+                    ErrorCategory::Database,
+                    "build_summaries",
+                    "invalid stored decision",
+                    e,
+                )
+            })?;
         summaries.push(WebImageSummaryRecord::new(
             id,
             captured_at,
@@ -1145,6 +1164,8 @@ async fn build_image_summaries_pg(
             download_status,
             processing_status,
             classification,
+            rejected != 0,
+            decision,
         ));
     }
     Ok(summaries)

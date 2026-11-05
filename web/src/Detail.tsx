@@ -24,7 +24,15 @@ import {
   type Lifecycle,
   type Recording,
 } from './api';
-import { Badge, CopyButton, ErrorBox, Loading, SafeURL, Time } from './ui';
+import {
+  Badge,
+  CopyButton,
+  ErrorBox,
+  Loading,
+  ProcessingBadge,
+  SafeURL,
+  Time,
+} from './ui';
 
 function LifecyclePanel({ label, state }: { label: string; state: Lifecycle }) {
   return (
@@ -447,7 +455,10 @@ export function Detail() {
           </p>
           <div className="badges">
             <Badge category="Download" value={detail.download.status} />
-            <Badge category="Model" value={detail.processing.status} />
+            <ProcessingBadge
+              status={detail.processing.status}
+              decisionRejected={detail.decision_rejected}
+            />
           </div>
           {classification ? (
             <>
