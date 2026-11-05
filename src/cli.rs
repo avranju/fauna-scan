@@ -44,6 +44,14 @@ pub enum Command {
     /// Process eligible images through the classifier.
     Scan(ScanArgs),
 
+    /// Requeue decision-rejected images with retained files for the next scan.
+    /// Use a new configuration to change the model, threshold, or disable filtering.
+    ReprocessRejected {
+        /// Requeue one image, or omit to requeue all rejected images.
+        #[arg(long)]
+        image_id: Option<i64>,
+    },
+
     /// Print database status counts grouped by download and processing state.
     Status,
 

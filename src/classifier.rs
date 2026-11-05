@@ -1793,6 +1793,11 @@ impl ClassifierError {
         }
     }
 
+    /// Static operation identifier, safe to use when attributing pipeline failures.
+    pub fn operation(&self) -> &'static str {
+        self.error.operation
+    }
+
     /// Return the underlying error category.
     pub fn category(&self) -> ErrorCategory {
         self.error.category
@@ -1987,6 +1992,7 @@ mod tests {
     fn build_classifier_url_rejects_credential_base_url() {
         let base = Url::parse("http://user:pass@localhost:8081/v1").unwrap();
         let result = ClassifierClient::from_config(&ClassifierConfig {
+            decision: None,
             endpoints: vec![ClassifierEndpointConfig {
                 enabled: true,
                 base_url: base,
@@ -2019,6 +2025,7 @@ mod tests {
     fn build_classifier_url_rejects_unsupported_scheme() {
         let base = Url::parse("ftp://localhost:8081/v1").unwrap();
         let result = ClassifierClient::from_config(&ClassifierConfig {
+            decision: None,
             endpoints: vec![ClassifierEndpointConfig {
                 enabled: true,
                 base_url: base,
@@ -2866,6 +2873,7 @@ mod tests {
     #[test]
     fn from_config_without_endpoints_fails() {
         let config = ClassifierConfig {
+            decision: None,
             endpoints: Vec::new(),
             poll_interval_seconds: 10,
             retry_limit: 5,

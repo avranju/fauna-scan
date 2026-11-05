@@ -104,6 +104,7 @@ fn make_test_config(
             },
         },
         classifier: ClassifierConfig {
+            decision: None,
             endpoints: Vec::new(),
             poll_interval_seconds: 10,
             retry_limit: 5,

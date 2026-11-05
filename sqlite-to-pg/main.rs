@@ -6,7 +6,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 
-const CURRENT_SQLITE_MIGRATION: i64 = 11;
+const CURRENT_SQLITE_MIGRATION: i64 = 12;
 const TABLES: &[&str] = &[
     "cameras",
     "images",
@@ -95,6 +95,8 @@ struct Image {
     processing_last_raw_response: Option<String>,
     processing_generation: i64,
     local_file_identity: Option<String>,
+    decision_json: Option<String>,
+    decision_rejected: i64,
 }
 
 #[derive(Debug, FromRow)]
@@ -305,7 +307,7 @@ async fn copy_images(
         }
         last_id = rows.last().expect("non-empty batch").id;
         let mut query = QueryBuilder::<Postgres>::new(
-            "INSERT INTO images (id, image_key, camera_id, track_id, capture_start_at, capture_end_at, playback_uri, canonical_playback_uri, codec_type, content_type, nvr_reported_size, local_path, download_status, download_attempts, downloaded_at, download_last_error, download_next_attempt_at, download_lease_until, processing_status, processing_attempts, processing_started_at, processing_completed_at, processing_last_error, processing_next_attempt_at, processing_lease_until, discovered_at, created_at, updated_at, processing_last_raw_response, processing_generation, local_file_identity) ",
+            "INSERT INTO images (id, image_key, camera_id, track_id, capture_start_at, capture_end_at, playback_uri, canonical_playback_uri, codec_type, content_type, nvr_reported_size, local_path, download_status, download_attempts, downloaded_at, download_last_error, download_next_attempt_at, download_lease_until, processing_status, processing_attempts, processing_started_at, processing_completed_at, processing_last_error, processing_next_attempt_at, processing_lease_until, discovered_at, created_at, updated_at, processing_last_raw_response, processing_generation, local_file_identity, decision_json, decision_rejected) ",
         );
         query.push_values(&rows, |mut b, row| {
             b.push_bind(row.id)
@@ -338,7 +340,9 @@ async fn copy_images(
                 .push_bind(&row.updated_at)
                 .push_bind(&row.processing_last_raw_response)
                 .push_bind(row.processing_generation)
-                .push_bind(&row.local_file_identity);
+                .push_bind(&row.local_file_identity)
+                .push_bind(&row.decision_json)
+                .push_bind(row.decision_rejected);
         });
         query.build().execute(&mut **tx).await?;
     }

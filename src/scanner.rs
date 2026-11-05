@@ -182,6 +182,9 @@ impl ScannerOptions {
             ));
         }
 
+        if let Some(decision) = &config.classifier.decision {
+            decision.validate()?;
+        }
         Ok(Self {
             poll_interval,
             retry_limit: config.classifier.retry_limit,
@@ -203,6 +206,8 @@ impl ScannerOptions {
 /// calls, durable state transitions, maintenance, and polling.
 #[derive(Clone)]
 pub struct Scanner {
+    /// Optional shared local decision client; None preserves the original pipeline.
+    pub decision: Option<Arc<crate::decision::DecisionClient>>,
     /// Database operations.
     pub database: DatabaseOps,
     /// Classifier clients, each served by an independent worker.
@@ -222,6 +227,7 @@ impl Scanner {
     ) -> Self {
         Self {
             database,
+            decision: None,
             classifiers: vec![classifier],
             rate_limits: vec![None],
             options,
@@ -259,10 +265,20 @@ impl Scanner {
         );
         Self {
             database,
+            decision: None,
             classifiers,
             rate_limits,
             options,
         }
+    }
+
+    /// Add an optional presence filter without changing vision endpoint behavior.
+    pub fn with_decision_filter(
+        mut self,
+        decision: Option<Arc<crate::decision::DecisionClient>>,
+    ) -> Self {
+        self.decision = decision;
+        self
     }
 
     /// Execute one scanner pass.
@@ -582,6 +598,7 @@ impl Scanner {
                 .await?
             {
                 ScannerOutcome::Completed => report.completed += 1,
+                ScannerOutcome::DecisionRejected => report.decision_rejected += 1,
                 ScannerOutcome::RetryScheduled => report.retry_scheduled += 1,
                 ScannerOutcome::Failed => report.failed += 1,
                 ScannerOutcome::Missing => report.missing += 1,
@@ -711,6 +728,76 @@ impl Scanner {
             self.cancel_unused_rate_limit_grant(rate_limit_grant.as_ref())
                 .await?;
             return Err(error);
+        }
+
+        // Run the presence filter before preparing/submitting the unchanged vision request.
+        if let Some(decision) = &self.decision {
+            let (tx, mut rx) = mpsc::channel::<AppError>(1);
+            let done = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(Notify::new());
+            let mut handle = Some(tokio::spawn(renew_lease_loop(
+                tx,
+                done.clone(),
+                stop.clone(),
+                image_id,
+                generation,
+                self.options.processing_lease_duration,
+                self.database.clone(),
+            )));
+            let started = Timestamp::new(Utc::now());
+            let result = tokio::select! {
+                error = rx.recv() => {
+                    let error = error.unwrap_or_else(|| AppError::new(ErrorCategory::Database, "decision_lease", "decision lease renewer stopped"));
+                    let _ = shutdown_renewer(&done, &stop, &mut handle, &mut rx).await;
+                    self.cancel_unused_rate_limit_grant(rate_limit_grant.as_ref()).await?;
+                    return Err(error);
+                }
+                result = decision.decide(&jpeg_data) => result,
+            };
+            if let Err(error) = shutdown_renewer(&done, &stop, &mut handle, &mut rx).await {
+                self.cancel_unused_rate_limit_grant(rate_limit_grant.as_ref())
+                    .await?;
+                return Err(error);
+            }
+            let probability = match result {
+                Ok(probability) => probability,
+                Err(error) => {
+                    tracing::warn!(image_id = image_id.get(), generation, attempt, error = %error, "Presence filter failed; preserving image under the processing retry policy");
+                    self.cancel_unused_rate_limit_grant(rate_limit_grant.as_ref())
+                        .await?;
+                    return self
+                        .handle_classifier_retry_failure(
+                            image_id,
+                            attempt,
+                            generation,
+                            &ClassifierError::new(error, RetryDisposition::Retryable, None),
+                        )
+                        .await;
+                }
+            };
+            let record =
+                decision.record(probability, generation, started, Timestamp::new(Utc::now()));
+            // Release the vision quota for a rejected image. Errors never become rejections.
+            if record.rejected {
+                self.cancel_unused_rate_limit_grant(rate_limit_grant.as_ref())
+                    .await?;
+            }
+            if let Err(error) = self.database.record_decision(image_id, &record).await {
+                if !record.rejected {
+                    self.cancel_unused_rate_limit_grant(rate_limit_grant.as_ref())
+                        .await?;
+                }
+                return Err(error);
+            }
+            if record.rejected {
+                tracing::info!(
+                    image_id = image_id.get(),
+                    probability,
+                    threshold = record.threshold,
+                    "Image rejected by decision filter (not a fauna classification)"
+                );
+                return Ok(ScannerOutcome::DecisionRejected);
+            }
         }
 
         // Build the classification request (synchronous Base64 encoding +
@@ -1253,6 +1340,7 @@ impl Scanner {
 pub struct ScannerPassReport {
     pub claimed: u64,
     pub completed: u64,
+    pub decision_rejected: u64,
     pub retry_scheduled: u64,
     pub failed: u64,
     pub missing: u64,
@@ -1269,6 +1357,7 @@ pub struct ScannerPassReport {
 fn merge_scanner_report(total: &mut ScannerPassReport, worker: ScannerPassReport) {
     total.claimed += worker.claimed;
     total.completed += worker.completed;
+    total.decision_rejected += worker.decision_rejected;
     total.retry_scheduled += worker.retry_scheduled;
     total.failed += worker.failed;
     total.missing += worker.missing;
@@ -1278,9 +1367,10 @@ impl std::fmt::Display for ScannerPassReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Scanner pass: claimed={}, completed={}, retry={}, failed={}, missing={}, recovered={}, gc_removed={}, gc_reconciled={}, gc_failures={}",
+            "Scanner pass: claimed={}, completed={}, decision_rejected={}, retry={}, failed={}, missing={}, recovered={}, gc_removed={}, gc_reconciled={}, gc_failures={}",
             self.claimed,
             self.completed,
+            self.decision_rejected,
             self.retry_scheduled,
             self.failed,
             self.missing,
@@ -1300,6 +1390,8 @@ impl std::fmt::Display for ScannerPassReport {
 pub enum ScannerOutcome {
     /// Classification succeeded and was persisted.
     Completed,
+    /// Presence filter rejected the image; no vision classification was made.
+    DecisionRejected,
     /// Retry scheduled with backoff.
     RetryScheduled,
     /// Permanent failure (exhausted retries, invalid image, permanent error).
@@ -1651,6 +1743,12 @@ async fn shutdown_renewer(
 fn classifier_error_safe_message(err: &ClassifierError) -> String {
     let category = err.category();
     let http_status = err.http_status();
+    if err.operation().starts_with("decision_") {
+        return match http_status {
+            Some(status) => format!("decision filter {category} (HTTP {status})"),
+            None => format!("decision filter {category}"),
+        };
+    }
 
     match (http_status, category) {
         (Some(status), _) => format!("classifier {category} (HTTP {status})"),
@@ -1734,6 +1832,7 @@ mod tests {
                 },
             },
             classifier: crate::configuration::ClassifierConfig {
+                decision: None,
                 endpoints: Vec::new(),
                 poll_interval_seconds: 10,
                 retry_limit: 5,
@@ -1949,6 +2048,7 @@ mod tests {
             .mount(&server)
             .await;
         let classifier_config = crate::configuration::ClassifierConfig {
+            decision: None,
             endpoints: vec![crate::configuration::ClassifierEndpointConfig {
                 enabled: true,
                 base_url: url::Url::parse(&server.uri()).unwrap(),
@@ -2048,6 +2148,7 @@ mod tests {
                 },
             },
             classifier: crate::configuration::ClassifierConfig {
+                decision: None,
                 endpoints: vec![crate::configuration::ClassifierEndpointConfig {
                     enabled: true,
                     base_url: url::Url::parse("http://localhost:8081/v1").unwrap(),
@@ -2125,6 +2226,7 @@ mod tests {
                 },
             },
             classifier: crate::configuration::ClassifierConfig {
+                decision: None,
                 endpoints: vec![crate::configuration::ClassifierEndpointConfig {
                     enabled: true,
                     base_url: url::Url::parse("http://localhost:8081/v1").unwrap(),
@@ -2201,6 +2303,7 @@ mod tests {
                 },
             },
             classifier: crate::configuration::ClassifierConfig {
+                decision: None,
                 endpoints: vec![crate::configuration::ClassifierEndpointConfig {
                     enabled: true,
                     base_url: url::Url::parse("http://localhost:8081/v1").unwrap(),
@@ -2278,6 +2381,7 @@ mod tests {
                 },
             },
             classifier: crate::configuration::ClassifierConfig {
+                decision: None,
                 endpoints: vec![crate::configuration::ClassifierEndpointConfig {
                     enabled: true,
                     base_url: url::Url::parse("http://localhost:8081/v1").unwrap(),

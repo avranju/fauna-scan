@@ -25,6 +25,9 @@ use url::Url;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[path = "scanner/decision.rs"]
+mod decision;
+
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 fn now_ts() -> Timestamp {
@@ -56,6 +59,7 @@ fn make_classifier_config(mock_base: &str) -> ClassifierConfig {
     let port = url.port().unwrap_or(80);
     let scheme = url.scheme();
     ClassifierConfig {
+        decision: None,
         endpoints: vec![fauna_scan::configuration::ClassifierEndpointConfig {
             enabled: true,
             base_url: Url::parse(&format!("{scheme}://{}:{}", url.host_str().unwrap(), port))
@@ -1018,6 +1022,7 @@ async fn no_reclassification_after_restart() {
 #[test]
 fn scanner_pass_report_display() {
     let report = ScannerPassReport {
+        decision_rejected: 0,
         claimed: 5,
         completed: 3,
         retry_scheduled: 1,
@@ -1042,6 +1047,7 @@ fn scanner_pass_report_display() {
 
     // Nonzero GC counters are also reported.
     let gc_report = ScannerPassReport {
+        decision_rejected: 0,
         claimed: 2,
         completed: 1,
         retry_scheduled: 0,
@@ -1267,6 +1273,7 @@ fn lease_equal_to_timeout_is_rejected() {
             },
         },
         classifier: ClassifierConfig {
+            decision: None,
             endpoints: vec![fauna_scan::configuration::ClassifierEndpointConfig {
                 enabled: true,
                 base_url: url::Url::parse("http://localhost:8081/v1").unwrap(),
@@ -1341,6 +1348,7 @@ fn lease_one_second_above_timeout_is_accepted() {
             },
         },
         classifier: ClassifierConfig {
+            decision: None,
             endpoints: vec![fauna_scan::configuration::ClassifierEndpointConfig {
                 enabled: true,
                 base_url: url::Url::parse("http://localhost:8081/v1").unwrap(),

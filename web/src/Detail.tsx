@@ -480,9 +480,11 @@ export function Detail() {
           ) : (
             <>
               <h2>
-                {detail.processing.status === 'new'
-                  ? 'Waiting to be classified.'
-                  : `Model: ${detail.processing.status.replaceAll('_', ' ')}`}
+                {detail.decision_rejected
+                  ? 'Skipped by presence filter'
+                  : detail.processing.status === 'new'
+                    ? 'Waiting to be classified.'
+                    : `Model: ${detail.processing.status.replaceAll('_', ' ')}`}
               </h2>
               <p className="muted">
                 {detail.processing.last_error ||
@@ -492,6 +494,22 @@ export function Detail() {
                 Next attempt: <Time value={detail.processing.next_attempt_at} />
               </p>
             </>
+          )}
+          {detail.decision && (
+            <section aria-label="Presence filter decision">
+              <h3>Presence filter</h3>
+              <p>
+                Fauna probability: {percent(detail.decision.probability)} ·
+                Threshold: {percent(detail.decision.threshold)}
+              </p>
+              <p className="muted text-xs">{detail.decision.model}</p>
+              {detail.decision_rejected && (
+                <p>
+                  Not sent for vision classification. This is not a verified
+                  absence of fauna.
+                </p>
+              )}
+            </section>
           )}
           <button className="primary" onClick={() => setTab('nvr')}>
             NVR image & video links

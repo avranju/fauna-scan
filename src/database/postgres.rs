@@ -623,7 +623,7 @@ impl PostgresDataStore {
     }
 
     async fn web_image_detail(&self, image_id: ImageId) -> AppResult<Option<WebImageDetailRecord>> {
-        let row = sqlx::query("SELECT images.id, images.image_key, images.capture_start_at, images.capture_end_at, images.discovered_at, images.local_path, images.download_status, images.download_attempts, images.downloaded_at, images.download_last_error, images.download_next_attempt_at, images.download_lease_until, images.processing_status, images.processing_attempts, images.processing_started_at, images.processing_completed_at, images.processing_last_error, images.processing_next_attempt_at, images.processing_lease_until, images.camera_id, cameras.channel_number, cameras.name, cameras.primary_track_id, cameras.picture_track_id, images.playback_uri, images.canonical_playback_uri FROM images LEFT JOIN cameras ON cameras.id = images.camera_id WHERE images.id = $1")
+        let row = sqlx::query("SELECT images.id, images.image_key, images.capture_start_at, images.capture_end_at, images.discovered_at, images.local_path, images.download_status, images.download_attempts, images.downloaded_at, images.download_last_error, images.download_next_attempt_at, images.download_lease_until, images.processing_status, images.processing_attempts, images.processing_started_at, images.processing_completed_at, images.processing_last_error, images.processing_next_attempt_at, images.processing_lease_until, images.camera_id, cameras.channel_number, cameras.name, cameras.primary_track_id, cameras.picture_track_id, images.playback_uri, images.canonical_playback_uri, images.decision_json, images.decision_rejected FROM images LEFT JOIN cameras ON cameras.id = images.camera_id WHERE images.id = $1")
             .bind(image_id.get()).fetch_optional(&self.pool).await.map_err(|e| map_sqlx_error("web_image_detail", e))?;
         let row = match row {
             Some(r) => r,
@@ -716,6 +716,24 @@ impl PostgresDataStore {
             _picture_track_id,
         );
 
+        let decision_json: Option<String> = row
+            .try_get("decision_json")
+            .map_err(|e| map_sqlx_error("web_image_detail", e))?;
+        let decision = decision_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| {
+                AppError::with_source(
+                    ErrorCategory::Database,
+                    "web_image_detail",
+                    "invalid stored decision",
+                    e,
+                )
+            })?;
+        let decision_rejected: i64 = row
+            .try_get("decision_rejected")
+            .map_err(|e| map_sqlx_error("web_image_detail", e))?;
+
         // Fetch classifications for this image
         let class_rows = sqlx::query("SELECT id, model, prompt_version, contains_wildlife, is_interesting, summary, species_json, confidence, classification_json, request_started_at, request_completed_at, created_at, bounding_boxes_json FROM classifications WHERE image_id = $1 ORDER BY request_completed_at DESC, id DESC")
             .bind(image_id.get())
@@ -785,6 +803,8 @@ impl PostgresDataStore {
             canonical_nvr_url,
             Some(playback_uri),
             classifications,
+            decision,
+            decision_rejected != 0,
         )))
     }
 
@@ -1757,6 +1777,82 @@ impl DataStore for PostgresDataStore {
         Ok(())
     }
 
+    async fn record_decision(
+        &self,
+        image_id: ImageId,
+        decision: &crate::decision::DecisionRecord,
+    ) -> AppResult<()> {
+        decision.validate()?;
+        let json = serde_json::to_string(decision).map_err(|e| {
+            AppError::with_source(
+                ErrorCategory::Database,
+                "record_decision",
+                "cannot serialize decision",
+                e,
+            )
+        })?;
+        let completed = format_timestamp(&decision.request_completed_at);
+        let now = format_timestamp(&Timestamp::new(chrono::Utc::now()));
+        let rejected = i64::from(decision.rejected);
+        let result = sqlx::query(
+            r#"UPDATE images SET decision_json = $1, decision_rejected = $2,
+                processing_status = CASE WHEN $3::bigint = 1 THEN 'done' ELSE processing_status END,
+                processing_completed_at = CASE WHEN $4::bigint = 1 THEN $5 ELSE processing_completed_at END,
+                processing_lease_until = CASE WHEN $6::bigint = 1 THEN NULL ELSE processing_lease_until END,
+                processing_next_attempt_at = NULL, processing_last_error = NULL,
+                processing_last_raw_response = NULL, updated_at = $7
+            WHERE id = $8 AND processing_status = 'processing'
+                AND processing_generation = $9 AND processing_lease_until > $10"#,
+        )
+        .bind(json)
+        .bind(rejected)
+        .bind(rejected)
+        .bind(rejected)
+        .bind(&completed)
+        .bind(rejected)
+        .bind(&now)
+        .bind(image_id.get())
+        .bind(decision.processing_generation)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error("record_decision", e))?;
+        if result.rows_affected() != 1 {
+            return Err(AppError::new(
+                ErrorCategory::Database,
+                "record_decision",
+                "processing ownership lost before decision persistence",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn requeue_decision_rejected(
+        &self,
+        image_id: Option<ImageId>,
+        now: &Timestamp,
+    ) -> AppResult<u64> {
+        let id = image_id.map(|id| id.get());
+        let result = sqlx::query(
+            r#"UPDATE images SET processing_status = 'new', processing_attempts = 0,
+                processing_started_at = NULL, processing_completed_at = NULL,
+                processing_next_attempt_at = NULL, processing_lease_until = NULL,
+                processing_last_error = NULL, processing_last_raw_response = NULL,
+                processing_generation = processing_generation + 1,
+                decision_rejected = 0, updated_at = $1
+            WHERE decision_rejected = 1 AND processing_status = 'done'
+                AND download_status = 'downloaded' AND local_path IS NOT NULL
+                AND ($2::bigint IS NULL OR id = $3)"#,
+        )
+        .bind(format_timestamp(now))
+        .bind(id)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error("requeue_decision_rejected", e))?;
+        Ok(result.rows_affected())
+    }
+
     async fn complete_classification(
         &self,
         image_id: ImageId,
@@ -1836,7 +1932,7 @@ impl DataStore for PostgresDataStore {
             .map_err(|e| map_sqlx_error("complete_classification_id", e))?;
 
         let update_result = sqlx::query(
-            r#"UPDATE images SET processing_status = 'done', processing_completed_at = $1,
+            r#"UPDATE images SET processing_status = 'done', decision_rejected = 0, processing_completed_at = $1,
                    processing_lease_until = NULL, processing_next_attempt_at = NULL,
                    processing_last_error = NULL, processing_last_raw_response = NULL, updated_at = $2
                WHERE id = $3 AND processing_status = 'processing' AND processing_generation = $4"#,
@@ -2008,7 +2104,7 @@ impl DataStore for PostgresDataStore {
                 COALESCE(SUM(CASE WHEN download_status = 'downloaded' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN download_status = 'pending' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN download_status = 'downloaded' AND processing_status IN ('new', 'processing', 'retry_wait') THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN processing_status = 'done' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN processing_status = 'done' AND decision_rejected = 0 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN download_status = 'retry_wait' THEN 1 ELSE 0 END), 0) + COALESCE(SUM(CASE WHEN processing_status = 'retry_wait' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN download_status IN ('unavailable', 'failed') THEN 1 ELSE 0 END), 0) + COALESCE(SUM(CASE WHEN processing_status IN ('failed', 'missing') THEN 1 ELSE 0 END), 0)
              FROM images"#,
@@ -2026,7 +2122,7 @@ impl DataStore for PostgresDataStore {
     }
 
     async fn get_image(&self, image_id: ImageId) -> AppResult<ImageRecord> {
-        let row = sqlx::query("SELECT id, image_key, camera_id, track_id, capture_start_at, capture_end_at, playback_uri, canonical_playback_uri, codec_type, content_type, nvr_reported_size, local_path, download_status, download_attempts, downloaded_at, download_last_error, download_next_attempt_at, download_lease_until, processing_status, processing_attempts, processing_started_at, processing_completed_at, processing_last_error, processing_last_raw_response, processing_generation, processing_next_attempt_at, processing_lease_until, discovered_at, created_at, updated_at FROM images WHERE id = $1")
+        let row = sqlx::query("SELECT id, image_key, camera_id, track_id, capture_start_at, capture_end_at, playback_uri, canonical_playback_uri, codec_type, content_type, nvr_reported_size, local_path, download_status, download_attempts, downloaded_at, download_last_error, download_next_attempt_at, download_lease_until, processing_status, processing_attempts, processing_started_at, processing_completed_at, processing_last_error, processing_last_raw_response, processing_generation, processing_next_attempt_at, processing_lease_until, discovered_at, created_at, updated_at, decision_json, decision_rejected FROM images WHERE id = $1")
             .bind(image_id.get()).fetch_one(&self.pool).await.map_err(|e| map_sqlx_error("get_image", e))?;
         // Parse all fields... (truncated for brevity - full implementation in production)
         let id: i64 = row.try_get(0).map_err(|e| map_sqlx_error("get_image", e))?;
@@ -2248,7 +2344,26 @@ impl DataStore for PostgresDataStore {
             )
         })?;
 
+        let decision_json: Option<String> = row
+            .try_get("decision_json")
+            .map_err(|e| map_sqlx_error("get_image", e))?;
+        let decision = decision_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| {
+                AppError::with_source(
+                    ErrorCategory::Database,
+                    "get_image",
+                    "invalid stored decision",
+                    e,
+                )
+            })?;
+        let decision_rejected: i64 = row
+            .try_get("decision_rejected")
+            .map_err(|e| map_sqlx_error("get_image", e))?;
         Ok(ImageRecord {
+            decision,
+            decision_rejected: decision_rejected != 0,
             id: ImageId::new(id),
             image_key: ImageKey::new(image_key),
             camera_id: CameraId::new(camera_id),
@@ -2376,10 +2491,10 @@ impl DataStore for PostgresDataStore {
         let cutoff_str = format_timestamp(cutoff);
         let min_id = after_image_id.map(|id| id.get());
         let rows: Vec<_> = if let Some(min_id) = min_id {
-            sqlx::query::<sqlx::postgres::Postgres>("SELECT id, local_path FROM images WHERE processing_status = 'done' AND local_path IS NOT NULL AND capture_start_at < $1 AND id > $2 AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0) AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1) ORDER BY images.id ASC LIMIT $3")
+            sqlx::query::<sqlx::postgres::Postgres>("SELECT id, local_path FROM images WHERE processing_status = 'done' AND decision_rejected = 0 AND local_path IS NOT NULL AND capture_start_at < $1 AND id > $2 AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0) AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1) ORDER BY images.id ASC LIMIT $3")
                 .bind(&cutoff_str).bind(min_id).bind(limit as i64)
         } else {
-            sqlx::query::<sqlx::postgres::Postgres>("SELECT id, local_path FROM images WHERE processing_status = 'done' AND local_path IS NOT NULL AND capture_start_at < $1 AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0) AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1) ORDER BY images.id ASC LIMIT $2")
+            sqlx::query::<sqlx::postgres::Postgres>("SELECT id, local_path FROM images WHERE processing_status = 'done' AND decision_rejected = 0 AND local_path IS NOT NULL AND capture_start_at < $1 AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0) AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1) ORDER BY images.id ASC LIMIT $2")
                 .bind(&cutoff_str).bind(limit as i64)
         }
         .fetch_all(&self.pool).await.map_err(|e| map_sqlx_error("garbage_collection_candidates", e))?;
@@ -2482,7 +2597,7 @@ impl DataStore for PostgresDataStore {
         let eligible: bool = sqlx::query_scalar(
             r#"SELECT EXISTS(
                  SELECT 1 FROM images
-                  WHERE id = $1 AND local_path = $2 AND processing_status = 'done'
+                  WHERE id = $1 AND local_path = $2 AND processing_status = 'done' AND decision_rejected = 0
                     AND capture_start_at < $3
                     AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0)
                     AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1)
@@ -2534,7 +2649,7 @@ impl DataStore for PostgresDataStore {
         let collected_at = format_timestamp(&Timestamp::new(Utc::now()));
         let update = sqlx::query(
             r#"UPDATE images SET local_path = NULL, local_file_identity = NULL, updated_at = $1
-                WHERE id = $2 AND local_path = $3 AND processing_status = 'done'
+                WHERE id = $2 AND local_path = $3 AND processing_status = 'done' AND decision_rejected = 0
                   AND capture_start_at < $4
                   AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0)
                   AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1)"#,
@@ -2567,7 +2682,7 @@ impl DataStore for PostgresDataStore {
         let path_str = candidate.local_path.to_string_lossy().to_string();
         let result = sqlx::query(
             r#"UPDATE images SET local_path = NULL, local_file_identity = NULL, updated_at = $1
-               WHERE id = $2 AND local_path = $3 AND processing_status = 'done'
+               WHERE id = $2 AND local_path = $3 AND processing_status = 'done' AND decision_rejected = 0
                  AND capture_start_at < $4
                  AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0)
                  AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1)"#,

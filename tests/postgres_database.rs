@@ -22,6 +22,9 @@ use fauna_scan::database::repository::{
 use fauna_scan::database::web_models::*;
 use fauna_scan::domain::{CameraId, ImageId, ImageKey, ProcessingStatus, Timestamp, TrackId};
 
+#[path = "postgres/decision.rs"]
+mod decision;
+
 /// Build a unique schema name from the test name using a UUID suffix
 /// to avoid collisions even when multiple tests start in the same second.
 /// Uses a non-reserved prefix (`fs_`) and places the UUID first so the

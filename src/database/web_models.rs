@@ -191,6 +191,9 @@ pub struct WebClassificationDetail {
 /// Image detail record for the detail API.
 #[derive(Debug, Clone, Serialize)]
 pub struct WebImageDetailRecord {
+    /// Presence-filter metadata, not a fauna identification result.
+    pub decision: Option<crate::decision::DecisionRecord>,
+    pub decision_rejected: bool,
     pub id: i64,
     pub image_key: String,
     pub captured_at: String,
@@ -439,6 +442,8 @@ impl WebImageDetailRecord {
         canonical_nvr_url: Option<String>,
         reported_nvr_url: Option<String>,
         classifications: Vec<WebClassificationDetail>,
+        decision: Option<crate::decision::DecisionRecord>,
+        decision_rejected: bool,
     ) -> Self {
         let content_url = (download_status == "downloaded" && local_path.is_some())
             .then(|| format!("/api/v1/images/{id}/content"));
@@ -472,6 +477,8 @@ impl WebImageDetailRecord {
                 reported_image_url: reported_nvr_url,
             },
             classifications,
+            decision,
+            decision_rejected,
         }
     }
 }

@@ -8,6 +8,7 @@ pub mod classifier;
 pub mod cli;
 pub mod configuration;
 pub mod database;
+pub mod decision;
 pub mod domain;
 pub mod downloader;
 pub mod error;

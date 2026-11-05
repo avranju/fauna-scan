@@ -1087,6 +1087,7 @@ mod tests {
                 },
             },
             classifier: crate::configuration::ClassifierConfig {
+                decision: None,
                 endpoints: Vec::new(),
                 poll_interval_seconds: 10,
                 retry_limit: 5,

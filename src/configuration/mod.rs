@@ -389,9 +389,15 @@ pub struct NvrDownloadConfig {
     pub playback_host_allowlist: Vec<String>,
 }
 
+#[cfg(test)]
+#[path = "decision_tests.rs"]
+mod decision_tests;
+
 /// Resolved classifier settings.
 #[derive(Debug, Clone)]
 pub struct ClassifierConfig {
+    /// Optional local fauna-presence filter. Absent or disabled preserves the original pipeline.
+    pub decision: Option<DecisionConfig>,
     /// Configured classifier endpoints. An empty list disables classification.
     pub endpoints: Vec<ClassifierEndpointConfig>,
     /// Poll interval in seconds.
@@ -404,6 +410,57 @@ pub struct ClassifierConfig {
     pub retry_max_delay_seconds: u32,
     /// Processing lease duration in seconds.
     pub processing_lease_seconds: u64,
+}
+
+/// Local SystemOne fauna-presence filter settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DecisionConfig {
+    pub enabled: bool,
+    /// Complete URL, including /v1/systemone.
+    pub endpoint: Url,
+    pub model: String,
+    pub threshold: f64,
+    pub request_timeout_seconds: u64,
+    /// Stored verbatim with each result, allowing prompt refinements to be audited.
+    pub prompt: String,
+}
+
+impl Default for DecisionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: Url::parse("http://127.0.0.1:8080/v1/systemone").unwrap(),
+            model: String::new(),
+            threshold: 0.6,
+            request_timeout_seconds: 30,
+            prompt: crate::decision::FAUNA_PROMPT.to_owned(),
+        }
+    }
+}
+
+impl DecisionConfig {
+    pub fn validate(&self) -> AppResult<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if crate::http::Origin::from_url(&self.endpoint).is_err()
+            || self.endpoint.query().is_some()
+            || self.endpoint.fragment().is_some()
+            || self.model.trim().is_empty()
+            || self.prompt.trim().is_empty()
+            || !self.threshold.is_finite()
+            || !(0.0..=1.0).contains(&self.threshold)
+            || self.request_timeout_seconds == 0
+        {
+            return Err(AppError::new(
+                ErrorCategory::Configuration,
+                "decision_config",
+                "classifier.decision requires an HTTP(S) endpoint without credentials/query/fragment, nonempty model and prompt, threshold in [0, 1], and positive timeout",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Resolved classifier generation settings.
@@ -559,6 +616,7 @@ struct RawNvrDownloadConfig {
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct RawClassifierConfig {
+    decision: Option<DecisionConfig>,
     poll_interval_seconds: Option<u64>,
     retry_limit: Option<u32>,
     retry_initial_delay_seconds: Option<u32>,
@@ -867,7 +925,11 @@ where
         .map(|(index, endpoint)| resolve_classifier_endpoint(endpoint, get_env, index))
         .collect::<AppResult<Vec<_>>>()?;
 
+    if let Some(decision) = &raw.decision {
+        decision.validate()?;
+    }
     Ok(ClassifierConfig {
+        decision: raw.decision.clone(),
         endpoints,
         poll_interval_seconds: raw.poll_interval_seconds.unwrap_or(10),
         retry_limit: raw.retry_limit.unwrap_or(5),

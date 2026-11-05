@@ -85,6 +85,17 @@ retry_initial_delay_seconds = 10
 retry_max_delay_seconds = 300
 processing_lease_seconds = 600
 
+# Optional local fauna-presence filter (disabled when omitted).
+# Only probability > threshold reaches vision; equality is rejected.
+# Rejections are not verified no-fauna classifications and retain their files.
+# [classifier.decision]
+# enabled = true
+# endpoint = "http://127.0.0.1:8080/v1/systemone" # full URL
+# model = "your-local-decision-model"
+# threshold = 0.6
+# request_timeout_seconds = 30
+# prompt = "Does this image contain at least one actual visible animal?"
+
 # Each endpoint gets one concurrent classifier worker.
 [[classifier.endpoints]]
 # Set to false to keep an endpoint configured but remove it from request rotation.

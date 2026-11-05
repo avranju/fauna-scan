@@ -205,7 +205,9 @@ pub enum ProcessingStatus {
     New,
     /// Currently being classified.
     Processing,
-    /// Classification completed successfully.
+    /// Processing completed: either vision classification or a presence-filter
+    /// rejection (`images.decision_rejected`). Only the former has a classification.
+    /// An explicit administrative requeue may reset rejected images to New.
     Done,
     /// Waiting before the next retry attempt.
     RetryWait,

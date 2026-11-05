@@ -39,6 +39,29 @@ pub async fn execute(command: Command, config_path: Option<&Path>) -> AppResult<
         Command::Discover => handle_discover(config_path).await,
         Command::Download(args) => handle_download(args, config_path).await,
         Command::Scan(args) => handle_scan(args, config_path).await,
+        Command::ReprocessRejected { image_id } => {
+            if image_id.is_some_and(|id| id <= 0) {
+                return Err(AppError::new(
+                    ErrorCategory::Configuration,
+                    "reprocess_rejected",
+                    "image-id must be positive",
+                ));
+            }
+            let config = Config::load(config_path)?;
+            create_runtime_directories(&config)?;
+            let database = Database::connect(&config.database).await?;
+            let count = database
+                .ops()
+                .requeue_decision_rejected(
+                    image_id.map(crate::domain::ImageId::new),
+                    &crate::domain::Timestamp::new(chrono::Utc::now()),
+                )
+                .await?;
+            println!(
+                "Requeued {count} decision-rejected images. Run scan to process them with the current configuration."
+            );
+            Ok(())
+        }
         Command::Status => handle_status(config_path)
             .await
             .map_err(|error| with_command_context("status", error)),
@@ -540,6 +563,10 @@ async fn handle_run(config_path: Option<&Path>) -> AppResult<()> {
         classifiers,
         rate_limits,
         scanner_options,
+    )
+    .with_decision_filter(
+        crate::decision::DecisionClient::from_optional_config(config.classifier.decision.as_ref())?
+            .map(Arc::new),
     );
 
     // Discovery is deliberately completed before either task is spawned.
@@ -773,6 +800,10 @@ async fn handle_scan(args: crate::cli::ScanArgs, config_path: Option<&Path>) -> 
         classifiers,
         rate_limits,
         options,
+    )
+    .with_decision_filter(
+        crate::decision::DecisionClient::from_optional_config(config.classifier.decision.as_ref())?
+            .map(Arc::new),
     );
 
     if args.once {
@@ -834,6 +865,7 @@ mod tests {
     #[test]
     fn classifier_clients_exclude_disabled_endpoints() {
         let config = ClassifierConfig {
+            decision: None,
             endpoints: vec![
                 endpoint(false, "ftp://disabled.invalid/v1"),
                 endpoint(true, "http://enabled.invalid/v1"),

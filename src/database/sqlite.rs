@@ -602,7 +602,7 @@ impl SqliteDataStore {
                       images.processing_next_attempt_at, images.processing_lease_until,
                       cameras.id as camera_id, cameras.channel_number, cameras.name,
                       cameras.primary_track_id, cameras.picture_track_id,
-                      images.playback_uri, images.canonical_playback_uri
+                      images.playback_uri, images.canonical_playback_uri, images.decision_json, images.decision_rejected
                  FROM images
                  LEFT JOIN cameras ON cameras.id = images.camera_id
                  WHERE images.id = ?"#,
@@ -690,6 +690,24 @@ impl SqliteDataStore {
             .try_get(25)
             .map_err(|e| map_sqlx_error("web_image_detail", e))?;
 
+        let decision_json: Option<String> = row
+            .try_get("decision_json")
+            .map_err(|e| map_sqlx_error("web_image_detail", e))?;
+        let decision = decision_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| {
+                AppError::with_source(
+                    ErrorCategory::Database,
+                    "web_image_detail",
+                    "invalid stored decision",
+                    e,
+                )
+            })?;
+        let decision_rejected: i64 = row
+            .try_get("decision_rejected")
+            .map_err(|e| map_sqlx_error("web_image_detail", e))?;
+
         // Fetch classifications for this image
         let class_rows: Vec<_> = sqlx::query(
             r#"SELECT id, model, prompt_version, contains_wildlife, is_interesting,
@@ -767,6 +785,8 @@ impl SqliteDataStore {
             canonical_nvr_url,
             Some(playback_uri),
             classifications,
+            decision,
+            decision_rejected != 0,
         )))
     }
 
@@ -1994,6 +2014,82 @@ impl DataStore for SqliteDataStore {
         Ok(())
     }
 
+    async fn record_decision(
+        &self,
+        image_id: ImageId,
+        decision: &crate::decision::DecisionRecord,
+    ) -> AppResult<()> {
+        decision.validate()?;
+        let json = serde_json::to_string(decision).map_err(|e| {
+            AppError::with_source(
+                ErrorCategory::Database,
+                "record_decision",
+                "cannot serialize decision",
+                e,
+            )
+        })?;
+        let completed = format_timestamp(&decision.request_completed_at);
+        let now = format_timestamp(&Timestamp::new(chrono::Utc::now()));
+        let rejected = i64::from(decision.rejected);
+        let result = sqlx::query(
+            r#"UPDATE images SET decision_json = ?, decision_rejected = ?,
+                processing_status = CASE WHEN ? = 1 THEN 'done' ELSE processing_status END,
+                processing_completed_at = CASE WHEN ? = 1 THEN ? ELSE processing_completed_at END,
+                processing_lease_until = CASE WHEN ? = 1 THEN NULL ELSE processing_lease_until END,
+                processing_next_attempt_at = NULL, processing_last_error = NULL,
+                processing_last_raw_response = NULL, updated_at = ?
+            WHERE id = ? AND processing_status = 'processing'
+                AND processing_generation = ? AND processing_lease_until > ?"#,
+        )
+        .bind(json)
+        .bind(rejected)
+        .bind(rejected)
+        .bind(rejected)
+        .bind(&completed)
+        .bind(rejected)
+        .bind(&now)
+        .bind(image_id.get())
+        .bind(decision.processing_generation)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error("record_decision", e))?;
+        if result.rows_affected() != 1 {
+            return Err(AppError::new(
+                ErrorCategory::Database,
+                "record_decision",
+                "processing ownership lost before decision persistence",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn requeue_decision_rejected(
+        &self,
+        image_id: Option<ImageId>,
+        now: &Timestamp,
+    ) -> AppResult<u64> {
+        let id = image_id.map(|id| id.get());
+        let result = sqlx::query(
+            r#"UPDATE images SET processing_status = 'new', processing_attempts = 0,
+                processing_started_at = NULL, processing_completed_at = NULL,
+                processing_next_attempt_at = NULL, processing_lease_until = NULL,
+                processing_last_error = NULL, processing_last_raw_response = NULL,
+                processing_generation = processing_generation + 1,
+                decision_rejected = 0, updated_at = ?
+            WHERE decision_rejected = 1 AND processing_status = 'done'
+                AND download_status = 'downloaded' AND local_path IS NOT NULL
+                AND (? IS NULL OR id = ?)"#,
+        )
+        .bind(format_timestamp(now))
+        .bind(id)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error("requeue_decision_rejected", e))?;
+        Ok(result.rows_affected())
+    }
+
     async fn complete_classification(
         &self,
         image_id: ImageId,
@@ -2080,7 +2176,7 @@ impl DataStore for SqliteDataStore {
 
         let update_result = sqlx::query(
             r#"UPDATE images SET
-                   processing_status = 'done',
+                   processing_status = 'done', decision_rejected = 0,
                    processing_completed_at = ?,
                    processing_lease_until = NULL,
                    processing_next_attempt_at = NULL,
@@ -2380,7 +2476,7 @@ impl DataStore for SqliteDataStore {
                 COALESCE(SUM(CASE WHEN download_status = 'pending' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN download_status = 'downloaded'
                     AND processing_status IN ('new', 'processing', 'retry_wait') THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN processing_status = 'done' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN processing_status = 'done' AND decision_rejected = 0 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN download_status = 'retry_wait' THEN 1 ELSE 0 END), 0)
                     + COALESCE(SUM(CASE WHEN processing_status = 'retry_wait' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN download_status IN ('unavailable', 'failed') THEN 1 ELSE 0 END), 0)
@@ -2417,7 +2513,7 @@ impl DataStore for SqliteDataStore {
                       processing_completed_at, processing_last_error,
                       processing_last_raw_response, processing_generation,
                       processing_next_attempt_at, processing_lease_until,
-                      discovered_at, created_at, updated_at
+                      discovered_at, created_at, updated_at, decision_json, decision_rejected
                  FROM images WHERE id = ?"#,
         )
         .bind(image_id.get())
@@ -2568,7 +2664,26 @@ impl DataStore for SqliteDataStore {
         let created_at = parse_timestamp_col(&row, 28)?;
         let updated_at = parse_timestamp_col(&row, 29)?;
 
+        let decision_json: Option<String> = row
+            .try_get("decision_json")
+            .map_err(|e| map_sqlx_error("get_image", e))?;
+        let decision = decision_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| {
+                AppError::with_source(
+                    ErrorCategory::Database,
+                    "get_image",
+                    "invalid stored decision",
+                    e,
+                )
+            })?;
+        let decision_rejected: i64 = row
+            .try_get("decision_rejected")
+            .map_err(|e| map_sqlx_error("get_image", e))?;
         Ok(ImageRecord {
+            decision,
+            decision_rejected: decision_rejected != 0,
             id: ImageId::new(id),
             image_key: ImageKey::new(image_key),
             camera_id: CameraId::new(camera_id),
@@ -2681,7 +2796,7 @@ impl DataStore for SqliteDataStore {
         let query = if let Some(min_id) = min_id {
             sqlx::query_as::<_, GarbageCollectionRow>(
                 r#"SELECT id, local_path FROM images
-                       WHERE processing_status = 'done'
+                       WHERE processing_status = 'done' AND decision_rejected = 0
                          AND local_path IS NOT NULL
                          AND capture_start_at < ?
                          AND id > ?
@@ -2695,7 +2810,7 @@ impl DataStore for SqliteDataStore {
         } else {
             sqlx::query_as::<_, GarbageCollectionRow>(
                 r#"SELECT id, local_path FROM images
-                       WHERE processing_status = 'done'
+                       WHERE processing_status = 'done' AND decision_rejected = 0
                          AND local_path IS NOT NULL
                          AND capture_start_at < ?
                          AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0)
@@ -2823,7 +2938,7 @@ impl DataStore for SqliteDataStore {
         let eligible: i64 = sqlx::query_scalar(
             r#"SELECT EXISTS(
                  SELECT 1 FROM images
-                  WHERE id = ? AND local_path = ? AND processing_status = 'done'
+                  WHERE id = ? AND local_path = ? AND processing_status = 'done' AND decision_rejected = 0
                     AND capture_start_at < ?
                     AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0)
                     AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1)
@@ -2879,7 +2994,7 @@ impl DataStore for SqliteDataStore {
         let collected_at = format_timestamp(&Timestamp::new(Utc::now()));
         let update = sqlx::query(
             r#"UPDATE images SET local_path = NULL, local_file_identity = NULL, updated_at = ?
-                WHERE id = ? AND local_path = ? AND processing_status = 'done'
+                WHERE id = ? AND local_path = ? AND processing_status = 'done' AND decision_rejected = 0
                   AND capture_start_at < ?
                   AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0)
                   AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1)"#,
@@ -2920,7 +3035,7 @@ impl DataStore for SqliteDataStore {
 
         let result = sqlx::query(
             r#"UPDATE images SET local_path = NULL, local_file_identity = NULL, updated_at = ?
-               WHERE id = ? AND local_path = ? AND processing_status = 'done'
+               WHERE id = ? AND local_path = ? AND processing_status = 'done' AND decision_rejected = 0
                  AND capture_start_at < ?
                  AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0)
                  AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1)"#,

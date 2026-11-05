@@ -116,6 +116,10 @@ pub struct DiscoveredImage {
 /// reports only the presence/length of the raw response.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ImageRecord {
+    /// Latest successful filter result; never an independent fauna classification.
+    pub decision: Option<crate::decision::DecisionRecord>,
+    /// True only while this image is a completed decision rejection.
+    pub decision_rejected: bool,
     pub id: ImageId,
     pub image_key: ImageKey,
     pub camera_id: CameraId,
@@ -188,6 +192,8 @@ impl std::fmt::Debug for ImageRecord {
                 ),
             )
             .field("processing_generation", &self.processing_generation)
+            .field("decision", &self.decision)
+            .field("decision_rejected", &self.decision_rejected)
             .field(
                 "processing_next_attempt_at",
                 &self.processing_next_attempt_at,
@@ -540,6 +546,8 @@ mod tests {
 
     fn sample_image_record(raw_response: Option<String>) -> ImageRecord {
         ImageRecord {
+            decision: None,
+            decision_rejected: false,
             id: ImageId::new(1),
             image_key: ImageKey::new("sentinel-key"),
             camera_id: CameraId::new(1),

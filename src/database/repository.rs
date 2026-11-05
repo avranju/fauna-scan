@@ -218,6 +218,22 @@ pub trait DataStore: Send + Sync {
         now: &Timestamp,
     ) -> AppResult<()>;
 
+    /// Persist a successful decision under the active generation and lease.
+    /// Rejections finish processing without inserting a fauna classification.
+    async fn record_decision(
+        &self,
+        image_id: ImageId,
+        decision: &crate::decision::DecisionRecord,
+    ) -> AppResult<()>;
+
+    /// Requeue completed rejected images with retained local files. Metadata is
+    /// retained until another successful decision; attempts reset for a fresh run.
+    async fn requeue_decision_rejected(
+        &self,
+        image_id: Option<ImageId>,
+        now: &Timestamp,
+    ) -> AppResult<u64>;
+
     /// Transactionally insert a classification and mark processing done.
     async fn complete_classification(
         &self,
@@ -602,6 +618,22 @@ impl DatabaseOps {
         self.inner
             .fail_processing(image_id, error, raw_response, generation, disposition, now)
             .await
+    }
+
+    pub async fn record_decision(
+        &self,
+        image_id: ImageId,
+        decision: &crate::decision::DecisionRecord,
+    ) -> AppResult<()> {
+        self.inner.record_decision(image_id, decision).await
+    }
+
+    pub async fn requeue_decision_rejected(
+        &self,
+        image_id: Option<ImageId>,
+        now: &Timestamp,
+    ) -> AppResult<u64> {
+        self.inner.requeue_decision_rejected(image_id, now).await
     }
 
     pub async fn complete_classification(

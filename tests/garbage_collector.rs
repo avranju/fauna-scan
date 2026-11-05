@@ -1679,6 +1679,7 @@ fn scanner_options_rejects_zero_retention() {
             },
         },
         classifier: fauna_scan::configuration::ClassifierConfig {
+            decision: None,
             endpoints: vec![fauna_scan::configuration::ClassifierEndpointConfig {
                 enabled: true,
                 base_url: url::Url::parse("http://localhost:8081/v1").unwrap(),

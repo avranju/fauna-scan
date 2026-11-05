@@ -23,6 +23,7 @@ fn make_classifier_config(mock_base: &str) -> ClassifierConfig {
     let scheme = url.scheme();
 
     ClassifierConfig {
+        decision: None,
         endpoints: vec![ClassifierEndpointConfig {
             enabled: true,
             base_url: Url::parse(&format!("{scheme}://{}:{}", url.host_str().unwrap(), port))

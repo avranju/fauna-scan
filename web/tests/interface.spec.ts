@@ -522,6 +522,52 @@ test('search is accessible, fits the viewport, and opens from any page', async (
   expect(new URL(page.url()).searchParams.get('range')).toBe('all');
 });
 
+test('presence-filter rejections are not presented as verified negative classifications', async ({
+  page,
+}) => {
+  await page.route('**/api/v1/images/1', (route) =>
+    route.fulfill({
+      json: {
+        ...image,
+        image_key: 'rejected-image',
+        discovered_at: captured,
+        download: { ...state, status: 'downloaded', downloaded_at: captured },
+        processing: state,
+        nvr: {
+          image_url: 'http://nvr.local/picture/1',
+          reported_image_url: null,
+        },
+        classifications: [],
+        decision_rejected: true,
+        decision: {
+          probability: 0.5,
+          threshold: 0.6,
+          model: 'local-presence-model',
+          prompt: 'Does this show an actual animal?',
+          rejected: true,
+          processing_generation: 1,
+          request_started_at: captured,
+          request_completed_at: captured,
+        },
+      },
+    }),
+  );
+  await page.goto('/images/1');
+  await expect(
+    page.getByRole('heading', { name: 'Skipped by presence filter' }),
+  ).toBeVisible();
+  const decision = page.getByRole('region', {
+    name: 'Presence filter decision',
+  });
+  await expect(decision).toContainText('50%');
+  await expect(decision).toContainText('60%');
+  await expect(decision).toContainText('local-presence-model');
+  await expect(decision).toContainText('not a verified absence of fauna');
+  await expect(
+    page.getByRole('heading', { name: 'No wildlife detected' }),
+  ).toHaveCount(0);
+});
+
 test('detail shows provenance, older results, zoom, and on-demand NVR recording', async ({
   page,
 }) => {

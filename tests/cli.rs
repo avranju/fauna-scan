@@ -31,10 +31,25 @@ fn help_lists_all_subcommands() {
             .and(predicate::str::contains("discover"))
             .and(predicate::str::contains("download"))
             .and(predicate::str::contains("scan"))
+            .and(predicate::str::contains("reprocess-rejected"))
             .and(predicate::str::contains("web"))
             .and(predicate::str::contains("api-token"))
             .and(predicate::str::contains("status")),
     );
+}
+
+#[test]
+fn reprocess_rejected_help_and_invalid_id() {
+    cmd()
+        .args(["reprocess-rejected", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--image-id"));
+    cmd()
+        .args(["reprocess-rejected", "--image-id", "0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("image-id must be positive"));
 }
 
 #[test]

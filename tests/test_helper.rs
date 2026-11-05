@@ -62,6 +62,7 @@ pub fn build_test_config(
             },
         },
         classifier: fauna_scan::configuration::ClassifierConfig {
+            decision: None,
             endpoints: vec![],
             poll_interval_seconds: 10,
             retry_limit: 5,

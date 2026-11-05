@@ -5,12 +5,73 @@ NVR picture metadata, downloads new JPEGs into a backend-neutral durable state
 (SQLite or PostgreSQL), and classifies them through one or more
 OpenAI-compatible vision API endpoints.
 
+## Optional local fauna-presence filter
+
+A local SystemOne decision model can filter candidates before the existing
+vision classifier. It estimates the probability of an **actual animal** (wild
+or domestic), rather than identifying species or locating animals. Only a
+probability **strictly greater than** the configured threshold proceeds to the
+unchanged vision pipeline; equality is rejected.
+
+```toml
+[classifier.decision]
+enabled = true
+endpoint = "http://127.0.0.1:8080/v1/systemone" # complete request URL
+model = "your-local-decision-model"
+threshold = 0.6
+request_timeout_seconds = 30
+# Optional: override the fauna-presence question for future prompt refinement.
+# prompt = "Does this image contain at least one actual visible animal?"
+```
+
+Omit this table or set `enabled = false` to restore vision-only processing.
+The client uses the sample SystemOne protocol: `model`, `state`, a JPEG data
+URL in `images`, and a `questions.wildlife` question of type `noul`. It requires
+`answers.wildlife.noul` to be a finite number in `[0, 1]`. HTTP failures,
+timeouts, and malformed responses schedule processing retries with the existing
+classifier backoff and retry limit. Exhausted retries become `failed`, **not**
+a rejection, and retain the image. The processing lease is renewed during the
+decision call. Vision quota reserved by the existing claim mechanism is released
+when no vision request is sent because of rejection or decision failure. Claims
+still wait for available vision quota before evaluating the presence filter.
+
+Migration 12 adds nullable `images.decision_json` and a `decision_rejected`
+flag in both database backends. The JSON stores the latest successful decision's
+probability, model, threshold, exact prompt, timestamps, and processing generation.
+Passing decisions remain stored even if vision classification fails or succeeds.
+Rejections use the existing `done` processing state with `decision_rejected = 1`
+and **do not create a wildlife classification**. They are not independently
+verified negative detections and are excluded from no-wildlife garbage collection.
+The image detail API and UI expose the filter outcome separately. Historical
+records remain unchanged, with null decision metadata, and are not automatically
+reprocessed.
+
+To reevaluate rejected images, first change the model, threshold, or prompt in
+your configuration (or disable the filter), then run:
+
+```bash
+fauna-scan --config config.toml reprocess-rejected                 # all retained rejections
+fauna-scan --config config.toml reprocess-rejected --image-id 123  # one image
+fauna-scan --config config.toml scan --once
+```
+
+Requeueing resets processing attempts, clears the current rejection flag, and
+invalidates the old processing generation. The previous successful decision is
+retained until a new successful decision replaces it; this is latest-result
+storage, not a complete decision-history log. Disabling the filter preserves
+that historical metadata while allowing vision classification. Images without
+a retained local path are not requeued. Missing files discovered during scanning
+follow the existing `missing` behavior. Rejected files are retained indefinitely
+unless explicitly removed, so plan storage capacity accordingly.
+
 ## Privacy and security
 
 Fauna Scan processes surveillance data. It persists camera metadata, NVR
 image URLs, downloaded JPEGs, and classification results in its configured
 database and output directory. When classification is enabled, each image sent
 for classification is transmitted to the configured OpenAI-compatible endpoint.
+When the optional decision filter is enabled, candidate JPEGs are also transmitted
+to its configured endpoint; only passing candidates reach the vision endpoint.
 
 Classifications include `bounding_boxes`: one image-relative box per visible
 animal (including domestic animals), with `x_min`, `y_min`, `x_max`, and `y_max`

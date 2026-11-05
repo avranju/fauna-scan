@@ -70,6 +70,17 @@ export interface ImageDetail extends Omit<
   processing: Lifecycle;
   nvr: { image_url: string | null; reported_image_url: string | null };
   classifications: Classification[];
+  decision_rejected?: boolean;
+  decision?: {
+    probability: number;
+    threshold: number;
+    model: string;
+    prompt: string;
+    rejected: boolean;
+    processing_generation: number;
+    request_started_at: string;
+    request_completed_at: string;
+  } | null;
 }
 
 export interface ImagePage {
