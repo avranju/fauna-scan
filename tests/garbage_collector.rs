@@ -16,6 +16,7 @@ use fauna_scan::garbage_collector;
 use fauna_scan::service_lifecycle::ShutdownToken;
 use sqlx::SqlitePool;
 use tempfile::TempDir;
+use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 #[path = "support/rejected_gc.rs"]
 mod rejected_gc;
@@ -906,6 +907,118 @@ async fn failure_isolation_continues_after_filesystem_error() {
     // The valid candidate's local_path must be cleared.
     let img2 = ops.get_image(ImageId::new(2)).await.unwrap();
     assert!(img2.local_path.is_none());
+}
+
+#[tokio::test]
+async fn collector_logs_start_and_throttled_progress_only_with_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db_path, _store, ops, pool, output_dir) = setup_db(&dir).await;
+    let retention = Duration::from_secs(4 * 86_400);
+    let now = now_ts();
+    let shutdown = ShutdownToken::new();
+    let log_path = dir.path().join("collector.log");
+    let logs = || std::fs::read_to_string(&log_path).unwrap();
+    let test_thread = std::thread::current().id();
+    let writer = std::fs::File::create(&log_path)
+        .unwrap()
+        .with_filter(move |_| std::thread::current().id() == test_thread);
+    // Use a global subscriber so concurrent tests cannot cache these callsites
+    // as disabled. Only this current-thread runtime's logs go into the file.
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(writer)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    garbage_collector::collect_non_wildlife_images(
+        &ops,
+        &output_dir,
+        retention,
+        &now,
+        &shutdown,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!logs().contains("Garbage collection"));
+
+    for id in 1..=4 {
+        let path = output_dir.join(format!("img-{id}.jpg"));
+        if id != 2 {
+            std::fs::write(&path, b"jpeg-data").unwrap();
+        }
+        insert_image(
+            &pool,
+            id,
+            &format!("img-{id}"),
+            &past_ts(5 * 24),
+            path.to_str().unwrap(),
+            "downloaded",
+            "done",
+        )
+        .await;
+        insert_classification(&pool, id, false).await;
+    }
+
+    let hook = garbage_collector::CollectorHook::new();
+    hook.enable_candidate_barrier();
+    let collect = garbage_collector::collect_non_wildlife_images(
+        &ops,
+        &output_dir,
+        retention,
+        &now,
+        &shutdown,
+        Some(&hook),
+    );
+    let observe = async {
+        hook.wait_for_candidate().await;
+        let initial = logs();
+        assert!(initial.contains("Garbage collection pass started"));
+        assert!(initial.contains("cutoff=2026-07-07T12:00:00Z"));
+        assert!(!initial.contains("Garbage collection progress"));
+        hook.release_candidate();
+
+        hook.wait_for_candidate().await;
+        assert!(!logs().contains("Garbage collection progress"));
+        // Move the rate-limiting clock while the second candidate is paused.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        hook.release_candidate();
+
+        hook.wait_for_candidate().await;
+        let during = logs();
+        let progress = during
+            .lines()
+            .find(|line| line.contains("Garbage collection progress"))
+            .unwrap();
+        for field in [
+            "candidates_checked=2",
+            "files_removed=1",
+            "missing_reconciled=1",
+            "filesystem_failures=0",
+        ] {
+            assert!(progress.contains(field), "missing {field} in {progress}");
+        }
+        assert!(!during.contains("Garbage collection pass completed"));
+        hook.release_candidate();
+
+        hook.wait_for_candidate().await;
+        hook.release_candidate();
+        hook.release();
+    };
+    let (report, ()) = tokio::join!(collect, observe);
+    assert_eq!(report.unwrap().files_removed, 3);
+    let final_logs = logs();
+    assert_eq!(
+        final_logs
+            .matches("Garbage collection pass started")
+            .count(),
+        1
+    );
+    assert_eq!(final_logs.matches("Garbage collection progress").count(), 1);
+    assert!(final_logs.contains("Garbage collection pass completed"));
 }
 
 // ── Collector pagination ────────────────────────────────────────────────

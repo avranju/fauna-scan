@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::database::repository::{DatabaseOps, GcOperation, GcOutcome};
 use crate::domain::ImageId;
@@ -19,6 +20,8 @@ use crate::service_lifecycle::ShutdownToken;
 
 /// Maximum number of candidates to fetch per batch during pagination.
 const CANDIDATE_BATCH_SIZE: u32 = 256;
+/// Minimum time between progress logs for a running sweep.
+const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Outcome report for a garbage collection pass.
 #[derive(Debug, Clone, Default)]
@@ -201,11 +204,14 @@ pub async fn collect_non_wildlife_images(
     }
 
     let mut after_image_id: Option<ImageId> = None;
+    let mut candidates_checked = 0_u64;
+    let mut last_progress_log = None;
 
     loop {
         // Check cancellation before fetching the next batch.
         if shutdown.is_cancelled() {
             tracing::info!(
+                candidates_checked,
                 files_removed = report.files_removed,
                 missing_reconciled = report.missing_files_reconciled,
                 filesystem_failures = report.filesystem_failures,
@@ -223,11 +229,17 @@ pub async fn collect_non_wildlife_images(
             break;
         }
 
+        let last_log_at = last_progress_log.get_or_insert_with(|| {
+            tracing::info!(%cutoff, "Garbage collection pass started");
+            Instant::now()
+        });
+
         // Process each candidate.
         for candidate in &candidates {
             // Check cancellation between candidates.
             if shutdown.is_cancelled() {
                 tracing::info!(
+                    candidates_checked,
                     files_removed = report.files_removed,
                     missing_reconciled = report.missing_files_reconciled,
                     filesystem_failures = report.filesystem_failures,
@@ -236,6 +248,20 @@ pub async fn collect_non_wildlife_images(
                 );
                 return Ok(report);
             }
+
+            // Report work already checked, only when another candidate remains.
+            let log_at = Instant::now();
+            if log_at.duration_since(*last_log_at) >= PROGRESS_LOG_INTERVAL {
+                tracing::info!(
+                    candidates_checked,
+                    files_removed = report.files_removed,
+                    missing_reconciled = report.missing_files_reconciled,
+                    filesystem_failures = report.filesystem_failures,
+                    "Garbage collection progress"
+                );
+                *last_log_at = log_at;
+            }
+            candidates_checked += 1;
 
             // Canonicalize only the candidate being considered. The database
             // transaction below performs the shared-wildlife lookup and stays
@@ -315,11 +341,9 @@ pub async fn collect_non_wildlife_images(
         }
     }
 
-    if report.files_removed > 0
-        || report.missing_files_reconciled > 0
-        || report.filesystem_failures > 0
-    {
+    if candidates_checked > 0 {
         tracing::info!(
+            candidates_checked,
             files_removed = report.files_removed,
             missing_reconciled = report.missing_files_reconciled,
             filesystem_failures = report.filesystem_failures,
