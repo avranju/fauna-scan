@@ -7,7 +7,11 @@ RUN npm ci
 COPY web ./
 RUN npm run format:check && npm run build
 
-FROM rust:1.97-slim-bookworm AS builder
+FROM rust:1.100.0-slim-bookworm AS builder
+
+# Install the stable patch release until its official Bookworm image is available.
+RUN rustup toolchain install 1.100.1 --profile minimal \
+    && rustup default 1.100.1
 
 WORKDIR /app
 
