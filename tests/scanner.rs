@@ -144,13 +144,15 @@ async fn setup_downloaded_images(
     .await
     .unwrap();
 
-    // Insert images.
+    // Keep fixtures recent unless a test explicitly ages them: scanner GC
+    // computes its retention cutoff from the real clock.
+    let captured_at = Timestamp::new(Utc::now());
     for i in 1..=count {
         let img = DiscoveredImage {
             image_key: ImageKey::new(format!("key-img-{}", i)),
             camera_id,
             track_id: TrackId::new("103"),
-            capture_start_at: now,
+            capture_start_at: captured_at,
             capture_end_at: None,
             playback_uri: format!("http://nvr/pic/{}", i),
             canonical_playback_uri: format!("http://nvr/pic/{}", i),

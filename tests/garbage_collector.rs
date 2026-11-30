@@ -1,4 +1,4 @@
-//! Integration tests for garbage collection of no-wildlife images.
+//! Integration tests for garbage collection of no-wildlife images and rejects.
 //!
 //! Uses temporary SQLite databases and filesystems with deterministic timestamps
 //! to verify removal, reconciliation, safety, failure isolation, pagination,
@@ -17,6 +17,9 @@ use fauna_scan::service_lifecycle::ShutdownToken;
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 
+#[path = "support/rejected_gc.rs"]
+mod rejected_gc;
+
 fn now_ts() -> Timestamp {
     Timestamp::new(Utc.with_ymd_and_hms(2026, 7, 11, 12, 0, 0).unwrap())
 }
@@ -31,7 +34,7 @@ fn past_ts(hours: i64) -> Timestamp {
 
 fn format_ts(ts: &Timestamp) -> String {
     ts.as_datetime()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
 async fn insert_image(
@@ -141,6 +144,76 @@ async fn setup_db(
     .unwrap();
 
     (db_path, Arc::new(store), ops, pool, output_dir)
+}
+
+async fn mark_rejected(pool: &SqlitePool, id: i64) {
+    sqlx::query("UPDATE images SET decision_rejected = 1, decision_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(&rejected_gc::decision()).unwrap())
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_rejected_file_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db_path, _store, ops, pool, output) = setup_db(&dir).await;
+    let mut id = 0;
+    let [reject, negative] = rejected_gc::check_retention(
+        &ops,
+        &output,
+        async |path, capture, status, rejected, wildlife| {
+            id += 1;
+            insert_image(
+                &pool,
+                id,
+                capture,
+                &capture.parse().unwrap(),
+                path.to_str().unwrap(),
+                "downloaded",
+                status,
+            )
+            .await;
+            if rejected {
+                mark_rejected(&pool, id).await;
+            }
+            if let Some(wildlife) = wildlife {
+                insert_classification(&pool, id, wildlife).await;
+            }
+            ImageId::new(id)
+        },
+    )
+    .await;
+    let retained_identities: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM images WHERE id IN (?, ?) AND local_file_identity IS NOT NULL",
+    )
+    .bind(reject.get())
+    .bind(negative.get())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retained_identities, 0);
+}
+
+#[tokio::test]
+async fn sqlite_requeue_wins_before_unlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db_path, _store, ops, pool, output) = setup_db(&dir).await;
+    let path = output.join("reject.jpg");
+    std::fs::write(&path, b"image").unwrap();
+    insert_image(
+        &pool,
+        1,
+        "reject",
+        &rejected_gc::OLD.parse().unwrap(),
+        path.to_str().unwrap(),
+        "downloaded",
+        "done",
+    )
+    .await;
+    mark_rejected(&pool, 1).await;
+    rejected_gc::check_requeue_wins(&ops, ImageId::new(1), &path).await;
 }
 
 #[tokio::test]

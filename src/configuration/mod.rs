@@ -281,9 +281,8 @@ pub struct GeneralConfig {
     pub output_directory: PathBuf,
     /// Application log level.
     pub log_level: LogLevel,
-    /// Number of days to retain images classified as not containing wildlife.
-    /// Images older than this duration (measured from capture time) and
-    /// classified as no-wildlife will be garbage collected.
+    /// Days from capture to retain files for completed presence-filter rejects
+    /// and images classified as containing no wildlife (default: 4).
     /// Images with any wildlife-positive classification are never collected.
     pub non_wildlife_image_retention_days: u64,
 }

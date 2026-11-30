@@ -301,7 +301,7 @@ pub trait DataStore: Send + Sync {
 
     // ── Garbage collection ──────────────────────────────────────────────
 
-    /// Page eligible no-wildlife image paths for garbage collection.
+    /// Page eligible rejected and no-wildlife image paths for garbage collection.
     async fn garbage_collection_candidates(
         &self,
         cutoff: &Timestamp,
@@ -330,7 +330,7 @@ pub trait DataStore: Send + Sync {
     ) -> AppResult<()>;
 
     /// Serialize the final eligibility check, shared-file check, unlink, and
-    /// path clearing against classification writes.
+    /// path clearing against classification writes and requeueing the candidate.
     ///
     /// The `operation` parameter is a boxed, object-safe callback that performs
     /// filesystem I/O while the database transaction is held.

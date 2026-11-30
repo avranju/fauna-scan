@@ -32,6 +32,12 @@ use crate::domain::{
 };
 use crate::error::{AppError, AppResult, ErrorCategory};
 
+const CLEAR_GC_PATH_SQL: &str = concat!(
+    "UPDATE images SET local_path = NULL, local_file_identity = NULL, updated_at = $1
+      WHERE id = $2 AND local_path = $3 AND capture_start_at < $4 AND ",
+    gc_eligibility_predicate!()
+);
+
 /// Concrete PostgreSQL-backed DataStore.
 #[derive(Clone)]
 pub struct PostgresDataStore {
@@ -1853,6 +1859,7 @@ impl DataStore for PostgresDataStore {
         image_id: Option<ImageId>,
         now: &Timestamp,
     ) -> AppResult<u64> {
+        // If GC holds the row lock, UPDATE waits and rechecks local_path.
         let id = image_id.map(|id| id.get());
         let result = sqlx::query(
             r#"UPDATE images SET processing_status = 'new', processing_attempts = 0,
@@ -2511,30 +2518,38 @@ impl DataStore for PostgresDataStore {
     ) -> AppResult<Vec<GarbageCollectionCandidate>> {
         let cutoff_str = format_timestamp(cutoff);
         let min_id = after_image_id.map(|id| id.get());
-        let rows: Vec<_> = if let Some(min_id) = min_id {
-            sqlx::query::<sqlx::postgres::Postgres>("SELECT id, local_path FROM images WHERE processing_status = 'done' AND decision_rejected = 0 AND local_path IS NOT NULL AND capture_start_at < $1 AND id > $2 AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0) AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1) ORDER BY images.id ASC LIMIT $3")
-                .bind(&cutoff_str).bind(min_id).bind(limit as i64)
+        let query = if let Some(min_id) = min_id {
+            sqlx::query_as::<_, (i64, String)>(concat!(
+                "SELECT id, local_path FROM images
+                  WHERE local_path IS NOT NULL AND capture_start_at < $1 AND id > $2 AND ",
+                gc_eligibility_predicate!(),
+                " ORDER BY images.id ASC LIMIT $3"
+            ))
+            .bind(&cutoff_str)
+            .bind(min_id)
+            .bind(i64::from(limit))
         } else {
-            sqlx::query::<sqlx::postgres::Postgres>("SELECT id, local_path FROM images WHERE processing_status = 'done' AND decision_rejected = 0 AND local_path IS NOT NULL AND capture_start_at < $1 AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0) AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1) ORDER BY images.id ASC LIMIT $2")
-                .bind(&cutoff_str).bind(limit as i64)
-        }
-        .fetch_all(&self.pool).await.map_err(|e| map_sqlx_error("garbage_collection_candidates", e))?;
-        let candidates: Vec<GarbageCollectionCandidate> = rows
-            .iter()
-            .map(|row| {
-                let id: i64 = row
-                    .try_get::<i64, usize>(0)
-                    .map_err(|e| map_sqlx_error("gc_candidate_id", e))?;
-                let path: String = row
-                    .try_get::<String, usize>(1)
-                    .map_err(|e| map_sqlx_error("gc_candidate_path", e))?;
-                Ok(GarbageCollectionCandidate {
-                    image_id: ImageId::new(id),
-                    local_path: PathBuf::from(path),
-                })
+            sqlx::query_as::<_, (i64, String)>(concat!(
+                "SELECT id, local_path FROM images
+                  WHERE local_path IS NOT NULL AND capture_start_at < $1 AND ",
+                gc_eligibility_predicate!(),
+                " ORDER BY images.id ASC LIMIT $2"
+            ))
+            .bind(&cutoff_str)
+            .bind(i64::from(limit))
+        };
+
+        let rows = query
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_error("garbage_collection_candidates", e))?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, path)| GarbageCollectionCandidate {
+                image_id: ImageId::new(id),
+                local_path: PathBuf::from(path),
             })
-            .collect::<AppResult<_>>()?;
-        Ok(candidates)
+            .collect())
     }
 
     async fn wildlife_file_references_needing_reconciliation(
@@ -2615,17 +2630,23 @@ impl DataStore for PostgresDataStore {
             .await
             .map_err(|e| map_sqlx_error("with_gc_candidate_lock", e))?;
 
-        let eligible: bool = sqlx::query_scalar(
-            r#"SELECT EXISTS(
-                 SELECT 1 FROM images
-                  WHERE id = $1 AND local_path = $2 AND processing_status = 'done' AND decision_rejected = 0
-                    AND capture_start_at < $3
-                    AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0)
-                    AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1)
-             )"#,
-        ).bind(candidate.image_id.get()).bind(&path_str).bind(&cutoff_str)
-        .fetch_one(tx.as_mut()).await.map_err(|e| map_sqlx_error("with_gc_candidate_eligibility", e))?;
-        if !eligible {
+        // Lock the image row through unlink and commit. A concurrent requeue
+        // UPDATE either wins before this check or waits and sees the cleared
+        // path. The advisory lock above still protects classification writes,
+        // including those on other rows that reference this file.
+        let eligible: Option<i64> = sqlx::query_scalar(concat!(
+            "SELECT id FROM images
+              WHERE id = $1 AND local_path = $2 AND capture_start_at < $3 AND ",
+            gc_eligibility_predicate!(),
+            " FOR NO KEY UPDATE"
+        ))
+        .bind(candidate.image_id.get())
+        .bind(&path_str)
+        .bind(&cutoff_str)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|e| map_sqlx_error("with_gc_candidate_eligibility", e))?;
+        if eligible.is_none() {
             return Err(AppError::new(
                 ErrorCategory::Database,
                 "with_gc_candidate",
@@ -2668,14 +2689,14 @@ impl DataStore for PostgresDataStore {
 
         let outcome = operation().await?;
         let collected_at = format_timestamp(&Timestamp::new(Utc::now()));
-        let update = sqlx::query(
-            r#"UPDATE images SET local_path = NULL, local_file_identity = NULL, updated_at = $1
-                WHERE id = $2 AND local_path = $3 AND processing_status = 'done' AND decision_rejected = 0
-                  AND capture_start_at < $4
-                  AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0)
-                  AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1)"#,
-        ).bind(&collected_at).bind(candidate.image_id.get()).bind(&path_str).bind(&cutoff_str)
-        .execute(tx.as_mut()).await.map_err(|e| map_sqlx_error("with_gc_candidate_clear_path", e))?;
+        let update = sqlx::query(CLEAR_GC_PATH_SQL)
+            .bind(&collected_at)
+            .bind(candidate.image_id.get())
+            .bind(&path_str)
+            .bind(&cutoff_str)
+            .execute(tx.as_mut())
+            .await
+            .map_err(|e| map_sqlx_error("with_gc_candidate_clear_path", e))?;
         if update.rows_affected() != 1 {
             return Err(AppError::new(
                 ErrorCategory::Database,
@@ -2701,14 +2722,14 @@ impl DataStore for PostgresDataStore {
         let cutoff_str = format_timestamp(cutoff);
         let collected_str = format_timestamp(collected_at);
         let path_str = candidate.local_path.to_string_lossy().to_string();
-        let result = sqlx::query(
-            r#"UPDATE images SET local_path = NULL, local_file_identity = NULL, updated_at = $1
-               WHERE id = $2 AND local_path = $3 AND processing_status = 'done' AND decision_rejected = 0
-                 AND capture_start_at < $4
-                 AND EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 0)
-                 AND NOT EXISTS (SELECT 1 FROM classifications WHERE classifications.image_id = images.id AND classifications.contains_wildlife = 1)"#,
-        ).bind(&collected_str).bind(candidate.image_id.get()).bind(&path_str).bind(&cutoff_str)
-        .execute(&self.pool).await.map_err(|e| map_sqlx_error("mark_local_file_garbage_collected", e))?;
+        let result = sqlx::query(CLEAR_GC_PATH_SQL)
+            .bind(&collected_str)
+            .bind(candidate.image_id.get())
+            .bind(&path_str)
+            .bind(&cutoff_str)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_error("mark_local_file_garbage_collected", e))?;
         if result.rows_affected() == 0 {
             let already_cleared: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM images WHERE id = $1 AND local_path IS NULL",

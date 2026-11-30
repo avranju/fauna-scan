@@ -41,7 +41,8 @@ probability, model, threshold, exact prompt, timestamps, and processing generati
 Passing decisions remain stored even if vision classification fails or succeeds.
 Rejections use the existing `done` processing state with `decision_rejected = 1`
 and **do not create a wildlife classification**. They are not independently
-verified negative detections and are excluded from no-wildlife garbage collection.
+verified negative detections; they are treated like no-wildlife classifications
+only for [local file retention](#image-retention-and-garbage-collection).
 The image list and detail APIs expose the filter outcome separately. In **Images →
 Image filters → Presence filter**, choose **Rejected** to view skipped images
 (`/images?range=all&decision_rejected=true`). Cards and table rows show **Skipped by
@@ -68,8 +69,8 @@ retained until a new successful decision replaces it; this is latest-result
 storage, not a complete decision-history log. Disabling the filter preserves
 that historical metadata while allowing vision classification. Images without
 a retained local path are not requeued. Missing files discovered during scanning
-follow the existing `missing` behavior. Rejected files are retained indefinitely
-unless explicitly removed, so plan storage capacity accordingly.
+follow the existing `missing` behavior. Once a file is collected, the image
+remains visible as a rejection but can no longer be requeued.
 
 ## Privacy and security
 
@@ -443,27 +444,24 @@ local file is later deleted.
 
 ### Image retention and garbage collection
 
-Fauna Scan automatically garbage collects locally downloaded images that have
-been classified as not containing wildlife. Only images whose classification
-processing has completed and that contain no wildlife-positive classification
-are eligible. Images with any wildlife-positive classification are preserved
-indefinitely.
+Fauna Scan uses `general.non_wildlife_image_retention_days` (default: 4 days)
+for both presence-filter rejects and images classified as containing no wildlife.
+An image is eligible if it has a local path, its processing status is `done`,
+its capture time is strictly older than the cutoff (current time minus retention),
+and it is marked rejected or has a no-wildlife classification. Any wildlife-positive
+classification protects the file, even if the row is marked rejected or another
+eligible row shares the same file.
 
-Retention is controlled by `general.non_wildlife_image_retention_days` in the
-configuration file (default: `4`). An image is eligible for collection when
-its `capture_start_at` is strictly older than the cutoff (current time minus
-retention), its processing status is `done`, and it has at least one
-`contains_wildlife = false` classification with no `contains_wildlife = true`
-classification. Collection runs as part of every scanner pass, including
-`scan --once`.
+Collection runs on every scanner pass, including `scan --once`. After upgrade,
+existing rejects older than the configured cutoff become eligible on the next
+scanner pass, subject to the same safeguards.
 
-When an eligible image is collected, its local file is removed and the
-`local_path` in the database is cleared to `NULL`. The image row, all
-classification records, download status, and completion timestamps are
-preserved in SQLite. Collected images remain available as
-metadata/classification records through the API but no longer expose content
-or thumbnail URLs. The `downloaded` status is unchanged, preserving the
-guarantee that collected files are not redownloaded.
+Collection removes the managed local file and clears its path and file identity
+in SQLite or PostgreSQL. The image row, decision metadata, rejection flag,
+classifications, download status, and completion timestamps are preserved.
+Collected images remain visible in the UI and API but no longer offer content
+or thumbnails. A rejection is not turned into a classification, and collected
+files are not redownloaded.
 
 ## Docker Compose deployment
 

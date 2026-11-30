@@ -7,6 +7,21 @@
 //!
 //! Concrete implementations live in [`sqlite`] and [`postgres`].
 
+// Shared by candidate selection, the pre-unlink recheck, and path clearing
+// in both backends. Rejections count only for file retention; any positive
+// classification overrides both reasons for collection.
+macro_rules! gc_eligibility_predicate {
+    () => {
+        "processing_status = 'done'
+         AND (decision_rejected = 1 OR EXISTS (
+             SELECT 1 FROM classifications WHERE image_id = images.id AND contains_wildlife = 0
+         ))
+         AND NOT EXISTS (
+             SELECT 1 FROM classifications WHERE image_id = images.id AND contains_wildlife = 1
+         )"
+    };
+}
+
 pub mod auth_models;
 pub mod models;
 pub mod repository;

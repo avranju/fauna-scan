@@ -123,7 +123,7 @@ fauna-scan --config /path/to/config.toml run
 database_path = "/home/user/.local/state/fauna-scan/fauna-scan.sqlite3"
 output_directory = "/home/user/Pictures/fauna-scan"
 log_level = "info"
-# Retention for no-wildlife images (days from capture time).
+# File retention for presence-filter rejects and no-wildlife images (days from capture time).
 non_wildlife_image_retention_days = 4
 
 [nvr]
@@ -1008,11 +1008,12 @@ The scanner loop shall:
 8. Continue with the next image.
 9. Sleep for the configured interval when no work is available.
 
-### 13.5 Garbage collection of no-wildlife images
+### 13.5 Garbage collection of presence-filter rejects and no-wildlife images
 
-The scanner shall automatically garbage collect locally downloaded images
-whose capture time exceeds a configurable retention duration and whose
-completed classifications contain no wildlife.
+The scanner shall automatically garbage collect local files for completed
+presence-filter rejects and images classified as containing no wildlife under
+one retention setting. The two outcomes remain distinct in the database,
+API, and UI.
 
 Configuration:
 
@@ -1028,22 +1029,30 @@ Eligibility criteria:
 * `processing_status = done`
 * `local_path IS NOT NULL`
 * `capture_start_at` is strictly older than `now - retention`
-* At least one classification with `contains_wildlife = 0`
+* `decision_rejected = 1` or at least one classification with `contains_wildlife = 0`
 * No classification with `contains_wildlife = 1`
 
 When an eligible image is collected:
 
-* The local file is removed.
-* `local_path` is cleared to `NULL` in the database.
-* The image row, classification rows, download status, and timestamps
-  are preserved.
-* The `downloaded` status is unchanged — the file is not redownloaded.
+* The managed local file is removed.
+* `local_path` and `local_file_identity` are cleared to `NULL` in the database.
+* The image row, decision metadata, rejection flag, classification rows,
+  download status, and completion timestamps are preserved.
+* No classification is created for the rejection, and downloaded files are not redownloaded.
 
 Images with any wildlife-positive classification are never collected,
-regardless of retention.
+regardless of retention. Files shared with wildlife-positive rows are also
+protected, including when the paths resolve to the same canonical file.
+
+A rejection can be requeued while its local file is retained. Collection and
+requeueing are coordinated: if requeueing wins, collection skips the image;
+if collection wins, requeueing skips the cleared row, which remains visible as
+a rejection.
 
 Collection runs as part of every scanner pass, including `scan --once`.
-If shutdown is requested, collection is skipped for that pass.
+Existing rejects older than the configured cutoff become eligible on the next
+scanner pass after upgrade, subject to the same safeguards. If shutdown is
+requested, collection is skipped for that pass.
 
 Per-file filesystem failures (e.g. permission denied, path outside root)
 are logged and reported but do not prevent later candidates from being
@@ -1055,12 +1064,15 @@ scanner pass, because durable reconciliation cannot be trusted.
 Acceptance criteria:
 
 1. Omitting `non_wildlife_image_retention_days` produces a validated 4-day retention.
-2. An image older than the cutoff with only negative classifications is collected.
+2. A completed reject without a classification or a completed image with only
+   negative classifications is collected when older than the cutoff.
 3. An image at exactly the cutoff or newer is not collected.
-4. Any image with a positive wildlife classification is never collected.
-5. Unclassified, in-progress, or failed images are not collected.
-6. Collection removes the file and clears `local_path` while preserving
-   the image row, classification rows, and download status.
+4. Any wildlife-positive classification prevents deletion of its file, even
+   if the image is marked rejected or another image references that file.
+5. Images with neither a rejection nor a classification, and images whose
+   processing status is not `done`, are not collected.
+6. Collection removes the file and clears its path and identity while preserving
+   the image row, rejection state, decision metadata, classifications, and download status.
 7. Already-missing eligible files have `local_path` reconciled without
    failing the pass.
 8. Paths outside the output directory are never deleted.
@@ -1069,7 +1081,8 @@ Acceptance criteria:
 
 ### 13.6 Successful completion
 
-An image shall be marked `done` only after the classification row has been committed successfully.
+An image shall be marked `done` after a classification is persisted or a
+presence-filter rejection is recorded. Rejections do not create classification rows.
 
 The classification insert and processing-state update shall occur in the same transaction.
 

@@ -128,12 +128,12 @@ async fn boundaries_persist_decisions_without_inventing_negative_classifications
         );
         assert_eq!(scanner.clone().execute_one_pass().await.unwrap().claimed, 0);
         let cutoff = Timestamp::new(Utc::now() + chrono::Duration::days(100));
-        assert!(
-            ops.garbage_collection_candidates(&cutoff, None, 10)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let candidates = ops
+            .garbage_collection_candidates(&cutoff, None, 10)
+            .await
+            .unwrap();
+        // Rejections only count for file retention; the accepted case is wildlife-positive.
+        assert_eq!(candidates.len(), usize::from(rejected));
         assert!(image.local_path.unwrap().exists());
     }
 }

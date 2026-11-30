@@ -65,12 +65,12 @@ async fn postgres_decision_persistence_reprocessing_and_generation_guards() {
         0
     );
     let cutoff = Timestamp::new(Utc::now() + chrono::Duration::days(1));
-    assert!(
-        ops.garbage_collection_candidates(&cutoff, None, 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let candidates = ops
+        .garbage_collection_candidates(&cutoff, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].image_id, id);
     // Concurrent administrative requeues must not reset an image twice.
     let (a, b) = tokio::join!(
         ops.requeue_decision_rejected(Some(id), &now),

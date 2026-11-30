@@ -24,6 +24,10 @@ use fauna_scan::domain::{CameraId, ImageId, ImageKey, ProcessingStatus, Timestam
 
 #[path = "postgres/decision.rs"]
 mod decision;
+#[path = "postgres/rejected_gc.rs"]
+mod postgres_rejected_gc;
+#[path = "support/rejected_gc.rs"]
+mod rejected_gc;
 
 /// Build a unique schema name from the test name using a UUID suffix
 /// to avoid collisions even when multiple tests start in the same second.
@@ -349,7 +353,8 @@ async fn test_sqlite_to_pg_preserves_users_sessions_and_api_tokens() {
 }
 
 /// Poll `pg_locks` until at least `expected_waiters` backends are confirmed
-/// waiting on the specific advisory lock held by `lock_pool`.
+/// from this test waiting on the advisory lock held by `lock_holder_pid`.
+/// Other schemas can contend on the same database-wide advisory lock.
 ///
 /// The complete self-join is performed in SQL so no lock identifiers need
 /// to be decoded and rebound at the Rust layer.  OID columns are cast to
@@ -358,12 +363,12 @@ async fn test_sqlite_to_pg_preserves_users_sessions_and_api_tokens() {
 ///
 /// Returns the number of distinct waiters observed within 5 seconds,
 /// or 0 if fewer than expected appear.
-async fn poll_lock_waiters(lock_pool: &PgPool, _lock_name: &str, expected_waiters: u32) -> u32 {
-    let lock_holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(lock_pool)
-        .await
-        .expect("lock holder PID");
-
+async fn poll_lock_waiters(
+    observer_pool: &PgPool,
+    lock_holder_pid: i32,
+    application_name: &str,
+    expected_waiters: u32,
+) -> u32 {
     // Count distinct backends waiting on the same advisory lock as the
     // holder.  The complete self-join runs in SQL using casts for OID
     // (→ bigint) and smallint (→ integer) columns, and IS NOT DISTINCT
@@ -375,6 +380,7 @@ async fn poll_lock_waiters(lock_pool: &PgPool, _lock_name: &str, expected_waiter
                 AND h.classid::bigint = w.classid::bigint
                 AND h.objid::bigint   = w.objid::bigint
                 AND h.objsubid::integer = w.objsubid::integer
+               JOIN pg_stat_activity a ON a.pid = w.pid AND a.application_name = $2
                WHERE h.locktype = 'advisory'
                  AND h.granted  = true
                  AND h.pid      = $1
@@ -383,7 +389,8 @@ async fn poll_lock_waiters(lock_pool: &PgPool, _lock_name: &str, expected_waiter
 
     let waiter_count: i64 = sqlx::query_scalar(count_query)
         .bind(lock_holder_pid)
-        .fetch_one(lock_pool)
+        .bind(application_name)
+        .fetch_one(observer_pool)
         .await
         .expect("count advisory-lock waiters");
 
@@ -396,7 +403,8 @@ async fn poll_lock_waiters(lock_pool: &PgPool, _lock_name: &str, expected_waiter
 
         let waiter_count: i64 = sqlx::query_scalar(count_query)
             .bind(lock_holder_pid)
-            .fetch_one(lock_pool)
+            .bind(application_name)
+            .fetch_one(observer_pool)
             .await
             .expect("count advisory-lock waiters");
 
@@ -2296,7 +2304,12 @@ async fn test_postgres_classification_vs_gc_race() {
 
     let (pool, schema) = setup_test_schema("test_postgres_classification_vs_gc_race", 4).await;
     let base_url = std::env::var("FAUNA_SCAN_TEST_POSTGRES_URL").unwrap();
-    let store = PostgresDataStore::connect(&Secret::new(schema_url(&base_url, &schema)), 4)
+    let application_name = Uuid::new_v4().simple().to_string();
+    let url = format!(
+        "{}&application_name={application_name}",
+        schema_url(&base_url, &schema)
+    );
+    let store = PostgresDataStore::connect(&Secret::new(url), 4)
         .await
         .expect("create PostgresDataStore");
     let ops = store.ops();
@@ -2408,6 +2421,10 @@ async fn test_postgres_classification_vs_gc_race() {
         .execute(&lock_pool)
         .await
         .expect("acquire advisory lock");
+    let lock_holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&lock_pool)
+        .await
+        .expect("lock holder PID");
 
     let ops_for_verify = ops.clone();
     let ops_for_gc = ops.clone();
@@ -2430,7 +2447,7 @@ async fn test_postgres_classification_vs_gc_race() {
     // advisory lock.  The self-join on pg_locks matches the holder
     // against waiters sharing the exact same lock identity, so unrelated
     // advisory locks cannot satisfy this check. ──
-    let class_waiters = poll_lock_waiters(&lock_pool, "fauna_scan_classification_gc", 1).await;
+    let class_waiters = poll_lock_waiters(&pool, lock_holder_pid, &application_name, 1).await;
     assert_eq!(
         class_waiters, 1,
         "classification must be the sole waiter on the advisory lock before GC starts"
@@ -2461,7 +2478,7 @@ async fn test_postgres_classification_vs_gc_race() {
     // ── Poll pg_locks until GC is also confirmed waiting on the lock.
     // After both tasks have reached the lock we expect exactly two
     // distinct waiters (classification + GC). ──
-    let gc_waiters = poll_lock_waiters(&lock_pool, "fauna_scan_classification_gc", 2).await;
+    let gc_waiters = poll_lock_waiters(&pool, lock_holder_pid, &application_name, 2).await;
     assert_eq!(
         gc_waiters, 2,
         "both classification and GC must be waiting on the advisory lock before release"

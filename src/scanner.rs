@@ -49,9 +49,8 @@ pub struct ScannerOptions {
     pub maximum_image_size_bytes: u64,
     /// Directory for downloaded images (used for garbage collection).
     pub output_directory: PathBuf,
-    /// Duration to retain images classified as not containing wildlife.
-    /// Images older than this (measured from capture time) are eligible
-    /// for garbage collection.
+    /// Capture-time retention for presence-filter rejects and images classified
+    /// as containing no wildlife.
     pub non_wildlife_image_retention: Duration,
 }
 
@@ -385,7 +384,7 @@ impl Scanner {
             return Ok(report);
         }
 
-        // Garbage collect eligible no-wildlife images.
+        // Garbage collect eligible presence-filter rejects and no-wildlife images.
         let gc_report = garbage_collector::collect_non_wildlife_images(
             &self.database,
             &self.options.output_directory,

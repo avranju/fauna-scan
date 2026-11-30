@@ -1,8 +1,8 @@
-//! Garbage collection of locally downloaded images classified as no-wildlife.
+//! Garbage collection of presence-filter rejects and no-wildlife images.
 //!
 //! Runs after classification workers finish draining a scanner pass.
-//! Collects images whose capture time is older than the retention cutoff
-//! and whose completed classifications contain no wildlife.
+//! Completed images with local files must be older than the capture-time cutoff.
+//! Any wildlife-positive classification protects the file from collection.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -239,7 +239,8 @@ pub async fn collect_non_wildlife_images(
 
             // Canonicalize only the candidate being considered. The database
             // transaction below performs the shared-wildlife lookup and stays
-            // held through unlinking, so classification writes cannot race it.
+            // held through unlinking, so classification writes and requeueing
+            // this candidate cannot race it.
             let canonical_identity = match tokio::fs::canonicalize(&candidate.local_path).await {
                 Ok(path) => Some(path),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
